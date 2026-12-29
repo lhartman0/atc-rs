@@ -270,9 +270,8 @@ impl Parser {
         match self.next() {
             Some(Token::Ident(s)) if s.len() == 1 => {
                 let ch = s.chars().next().unwrap();
-                Direction::from_key(ch).ok_or_else(|| {
-                    MapParseError::new(format!("Invalid direction key '{}'", ch))
-                })
+                Direction::from_key(ch)
+                    .ok_or_else(|| MapParseError::new(format!("Invalid direction key '{}'", ch)))
             }
             other => Err(MapParseError::new(format!(
                 "Expected direction key (wedcxzaq), got {:?}",

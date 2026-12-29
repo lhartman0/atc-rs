@@ -7,10 +7,10 @@ use crossterm::event::{
     MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::queue;
-use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor};
-use crossterm::terminal::{
-    self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+use crossterm::style::{
+    Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
 };
+use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 
 use crate::command::{CommandInput, SubmitOutcome};
 use crate::engine::{GameState, Plane};
@@ -33,7 +33,13 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut out = io::stdout();
-        let _ = queue!(out, DisableMouseCapture, ResetColor, Show, LeaveAlternateScreen);
+        let _ = queue!(
+            out,
+            DisableMouseCapture,
+            ResetColor,
+            Show,
+            LeaveAlternateScreen
+        );
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();
     }
@@ -60,7 +66,7 @@ impl BeaconCursor {
         self.pos.y = (self.pos.y + dy).clamp(1, (map.height - 2).max(1));
     }
 
-    fn activate(&mut self, stdout: &mut Stdout) -> io::Result<()> {
+    fn activate<W: Write>(&mut self, stdout: &mut W) -> io::Result<()> {
         if !self.active {
             self.active = true;
             queue!(stdout, EnableMouseCapture)?;
@@ -68,7 +74,7 @@ impl BeaconCursor {
         Ok(())
     }
 
-    fn deactivate(&mut self, stdout: &mut Stdout) -> io::Result<()> {
+    fn deactivate<W: Write>(&mut self, stdout: &mut W) -> io::Result<()> {
         if self.active {
             self.active = false;
             queue!(stdout, DisableMouseCapture)?;
@@ -127,13 +133,11 @@ fn build_radar_cells(state: &GameState) -> Vec<Vec<RadarCell>> {
     let mut grid = vec![vec![RadarCell::new('.', ' ', CellStyle::EmptyDot); w]; h];
 
     // 1. Borders
-    for x in 0..w {
-        grid[0][x] = RadarCell::new('-', '-', CellStyle::Border);
-        grid[h - 1][x] = RadarCell::new('-', '-', CellStyle::Border);
-    }
-    for y in 0..h {
-        grid[y][0] = RadarCell::new('|', ' ', CellStyle::Border);
-        grid[y][w - 1] = RadarCell::new('|', ' ', CellStyle::Border);
+    grid[0].fill(RadarCell::new('-', '-', CellStyle::Border));
+    grid[h - 1].fill(RadarCell::new('-', '-', CellStyle::Border));
+    for row in &mut grid {
+        row[0] = RadarCell::new('|', ' ', CellStyle::Border);
+        row[w - 1] = RadarCell::new('|', ' ', CellStyle::Border);
     }
     grid[0][0] = RadarCell::new('+', '-', CellStyle::Border);
     grid[0][w - 1] = RadarCell::new('+', ' ', CellStyle::Border);
@@ -178,7 +182,11 @@ fn build_radar_cells(state: &GameState) -> Vec<Vec<RadarCell>> {
         let x = exit.pos.x as usize;
         let y = exit.pos.y as usize;
         let pad = if y == 0 || y == h - 1 {
-            if x == w - 1 { ' ' } else { '-' }
+            if x == w - 1 {
+                ' '
+            } else {
+                '-'
+            }
         } else {
             ' '
         };
@@ -205,7 +213,11 @@ fn build_radar_cells(state: &GameState) -> Vec<Vec<RadarCell>> {
     let mut planes: Vec<&Plane> = state.airborne.iter().collect();
     planes.sort_by_key(|p| {
         (
-            if p.status == PlaneStatus::Marked { 1 } else { 0 },
+            if p.status == PlaneStatus::Marked {
+                1
+            } else {
+                0
+            },
             p.altitude,
         )
     });
@@ -261,7 +273,10 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
 
     let mut input = CommandInput::new();
     let mut cursor = BeaconCursor::new(&state.map);
-    let mut last_status = format!("Arena: {} (update every {}s)", state.map.name, state.map.update_secs);
+    let mut last_status = format!(
+        "Arena: {} (update every {}s)",
+        state.map.name, state.map.update_secs
+    );
     let session_start = Instant::now();
     let mut last_tick = Instant::now();
     let tick_interval = Duration::from_secs(state.map.update_secs.max(1));
@@ -290,9 +305,19 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
                 last_tick,
             )?;
             // Wait for user acknowledgement on game over.
-            if let Event::Key(KeyEvent { code, modifiers, .. }) = event::read()? {
-                let is_exit = matches!(code, KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc | KeyCode::Char(' '))
-                    || (code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL));
+            if let Event::Key(KeyEvent {
+                code, modifiers, ..
+            }) = event::read()?
+            {
+                let is_exit = matches!(
+                    code,
+                    KeyCode::Enter
+                        | KeyCode::Char('q')
+                        | KeyCode::Char('Q')
+                        | KeyCode::Esc
+                        | KeyCode::Char(' ')
+                ) || (code == KeyCode::Char('c')
+                    && modifiers.contains(KeyModifiers::CONTROL));
                 if is_exit {
                     break;
                 }
@@ -404,13 +429,13 @@ fn step_with_notifications(state: &mut GameState, last_status: &mut String) {
     }
 }
 
-fn handle_mouse(
+fn handle_mouse<W: Write>(
     mouse: MouseEvent,
     state: &mut GameState,
     input: &mut CommandInput,
     cursor: &mut BeaconCursor,
     last_status: &mut String,
-    stdout: &mut Stdout,
+    stdout: &mut W,
 ) -> io::Result<()> {
     if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
         return Ok(());
@@ -435,14 +460,14 @@ fn handle_mouse(
 }
 
 /// Returns `true` if the user requested to quit.
-fn handle_key(
+fn handle_key<W: Write>(
     key: KeyEvent,
     state: &mut GameState,
     input: &mut CommandInput,
     cursor: &mut BeaconCursor,
     last_status: &mut String,
     last_tick: &mut Instant,
-    stdout: &mut Stdout,
+    stdout: &mut W,
 ) -> io::Result<bool> {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
@@ -561,6 +586,31 @@ fn draw_screen(
     last_tick: Instant,
 ) -> io::Result<()> {
     let (term_w, term_h) = terminal::size().unwrap_or((80, 24));
+    draw_screen_with_size(
+        out,
+        term_w,
+        term_h,
+        state,
+        input,
+        cursor,
+        last_status,
+        tick_interval,
+        last_tick,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_screen_with_size<W: Write>(
+    out: &mut W,
+    term_w: u16,
+    term_h: u16,
+    state: &GameState,
+    input: &CommandInput,
+    cursor: BeaconCursor,
+    last_status: &str,
+    tick_interval: Duration,
+    last_tick: Instant,
+) -> io::Result<()> {
     let map: &AirspaceMap = &state.map;
     let radar_cols = (map.width as u16) * 2;
     let radar_rows = map.height as u16;
@@ -593,7 +643,11 @@ fn draw_screen(
             grid[cy][cx] = RadarCell::new('*', next_digit, CellStyle::CursorValid);
         } else {
             let existing = grid[cy][cx];
-            grid[cy][cx] = RadarCell::new(existing.chars[0], existing.chars[1], CellStyle::CursorInvalid);
+            grid[cy][cx] = RadarCell::new(
+                existing.chars[0],
+                existing.chars[1],
+                CellStyle::CursorInvalid,
+            );
         }
     }
 
@@ -611,13 +665,25 @@ fn draw_screen(
                     queue!(out, SetForegroundColor(Color::Blue))?;
                 }
                 CellStyle::Exit => {
-                    queue!(out, SetForegroundColor(Color::Yellow), SetAttribute(Attribute::Bold))?;
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Yellow),
+                        SetAttribute(Attribute::Bold)
+                    )?;
                 }
                 CellStyle::Beacon => {
-                    queue!(out, SetForegroundColor(Color::Cyan), SetAttribute(Attribute::Bold))?;
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Cyan),
+                        SetAttribute(Attribute::Bold)
+                    )?;
                 }
                 CellStyle::Airport => {
-                    queue!(out, SetForegroundColor(Color::Green), SetAttribute(Attribute::Bold))?;
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Green),
+                        SetAttribute(Attribute::Bold)
+                    )?;
                 }
                 CellStyle::PlaneMarked => {
                     queue!(
@@ -690,7 +756,11 @@ fn draw_screen(
     };
     queue!(out, MoveTo(info_col, 1))?;
     if state.beacon_credits > 0 {
-        queue!(out, SetForegroundColor(Color::Cyan), SetAttribute(Attribute::Bold))?;
+        queue!(
+            out,
+            SetForegroundColor(Color::Cyan),
+            SetAttribute(Attribute::Bold)
+        )?;
     } else {
         queue!(out, SetForegroundColor(Color::DarkGrey))?;
     }
@@ -715,7 +785,11 @@ fn draw_screen(
         let line = p.info_line();
         queue!(out, MoveTo(info_col, row_cursor))?;
         if p.is_low_fuel() {
-            queue!(out, SetForegroundColor(Color::Red), SetAttribute(Attribute::Bold))?;
+            queue!(
+                out,
+                SetForegroundColor(Color::Red),
+                SetAttribute(Attribute::Bold)
+            )?;
         } else if p.status != PlaneStatus::Marked {
             queue!(out, SetForegroundColor(Color::DarkGrey))?;
         }
@@ -845,7 +919,11 @@ fn draw_screen(
         let prompt = format!("> {}_", input.display_text());
         queue!(out, MoveTo(0, input_row))?;
         if input.error_message.is_some() {
-            queue!(out, SetAttribute(Attribute::Underlined), SetForegroundColor(Color::Red))?;
+            queue!(
+                out,
+                SetAttribute(Attribute::Underlined),
+                SetForegroundColor(Color::Red)
+            )?;
         }
         queue!(out, Print(truncate(&prompt, input_w)), ResetColor)?;
 
@@ -910,4 +988,755 @@ fn draw_screen(
 
 fn truncate(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::GameOverReason;
+    use crate::map::{load_builtin_map, parse_map};
+    use crate::rng::Rng;
+    use crate::types::{Direction, HeadingCommand, PlaneKind};
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_plane(
+        id: u8,
+        kind: PlaneKind,
+        status: PlaneStatus,
+        pos: Coord,
+        altitude: i32,
+        fuel: i32,
+        origin: Destination,
+        destination: Destination,
+        on_ground: bool,
+    ) -> Plane {
+        Plane {
+            id,
+            kind,
+            status,
+            pos,
+            dir: Direction::EAST,
+            heading_cmd: HeadingCommand::Maintain,
+            delayed: None,
+            altitude,
+            target_altitude: altitude,
+            fuel,
+            origin,
+            destination,
+            on_ground,
+            move_parity: 0,
+        }
+    }
+
+    #[test]
+    fn truncate_respects_max_chars() {
+        assert_eq!(truncate("hello", 10), "hello");
+        assert_eq!(truncate("hello", 5), "hello");
+        assert_eq!(truncate("hello world", 5), "hello");
+        assert_eq!(truncate("", 3), "");
+    }
+
+    #[test]
+    fn handle_key_covers_control_navigation_and_command_submission() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(7));
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(10, 7),
+            7,
+            40,
+            Destination::Exit(0),
+            Destination::Exit(2),
+            false,
+        ));
+
+        let mut input = CommandInput::new();
+        let mut cursor = BeaconCursor::new(&state.map);
+        let mut last_status = String::from("init");
+        let mut last_tick = Instant::now();
+        let mut buf: Vec<u8> = Vec::new();
+
+        // Ctrl-C and Ctrl-D request quit.
+        assert!(handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert!(handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+
+        // Ctrl-L writes terminal clear sequence without quitting.
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert!(!buf.is_empty());
+
+        // Unhandled Ctrl key is a no-op.
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+
+        // Empty Enter fast-forwards the clock.
+        assert_eq!(state.clock, 0);
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert_eq!(state.clock, 1);
+
+        // Type partial command, test Backspace, Ctrl-U, Esc, and unhandled key.
+        for ch in ['a', 'a'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap();
+        }
+        assert_eq!(input.display_text(), "a: altitude ");
+
+        // Submitting incomplete command sets error message.
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.error_message.is_some());
+
+        handle_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: ");
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.is_empty());
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.is_empty());
+
+        // Unhandled non-char key (F1) is ignored.
+        handle_key(
+            KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+
+        // Submit valid command to plane 'a' -> updates last_status and clears input.
+        for ch in ['a', 'a', '9'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap();
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(last_status.contains("Sent:"));
+        assert!(input.is_empty());
+        assert_eq!(state.find_plane('a').unwrap().target_altitude, 9);
+
+        // Submit command for nonexistent plane 'z' -> sets error on input.
+        for ch in ['z', 'm'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap();
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("No plane 'z'"));
+    }
+
+    #[test]
+    fn beacon_cursor_mode_keyboard_mouse_and_notifications() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(3));
+        let mut input = CommandInput::new();
+        let mut cursor = BeaconCursor::new(&state.map);
+        let mut last_status = String::from("init");
+        let mut last_tick = Instant::now();
+        let mut buf: Vec<u8> = Vec::new();
+
+        // Attempting to enter beacon mode with 0 credits sets an error.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Need 3 safe"));
+
+        // Earn 1 credit by exiting 3 planes via step_with_notifications.
+        for _ in 0..3 {
+            state.airborne.push(make_plane(
+                0,
+                PlaneKind::Jet,
+                PlaneStatus::Marked,
+                Coord::new(28, 7),
+                9,
+                40,
+                Destination::Exit(0),
+                Destination::Exit(2),
+                false,
+            ));
+            step_with_notifications(&mut state, &mut last_status);
+        }
+        assert_eq!(state.beacon_credits, 1);
+        assert!(last_status.contains("Beacon credit earned"));
+
+        // Enter beacon mode with Tab, move in all 4 directions, cancel with Ctrl-U.
+        handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+        let start = cursor.pos;
+
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Char('k'),
+            KeyCode::Char('j'),
+            KeyCode::Char('h'),
+            KeyCode::Char('l'),
+            KeyCode::F(2),
+        ] {
+            handle_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap();
+        }
+        assert_eq!(cursor.pos, start);
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
+
+        // Re-enter with '*', move onto existing beacon 0 (12, 7) -> Enter fails cleanly.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        cursor.pos = Coord::new(12, 7);
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("already has beacon"));
+
+        // Non-left mouse event and out-of-bounds click are ignored.
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut buf,
+        )
+        .unwrap();
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 70,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+
+        // Click on airport (20, 15) -> col 40, row 15 -> sets error and stays active.
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 40,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("airport"));
+
+        // Click valid cell (5, 5) -> col 10, row 5 -> places beacon *2 and exits cursor mode.
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
+        assert_eq!(state.beacons_added, 1);
+        assert!(last_status.contains("Placed beacon *2"));
+
+        // Grant another credit, enter cursor mode, cancel with Esc, re-enter, place via Enter.
+        state.beacon_credits = 1;
+        handle_key(
+            KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        cursor.pos = Coord::new(6, 6);
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
+        assert_eq!(state.beacons_added, 2);
+        assert!(last_status.contains("Placed beacon *3"));
+    }
+
+    #[test]
+    fn draw_screen_renders_small_terminal_active_session_and_game_over() {
+        let map_src = "\
+            update = 5; newplane = 5; width = 12; height = 10;\n\
+            exit: (0 4 d) (11 4 a) (5 0 x) (5 9 w);\n\
+            beacon: (6 4);\n\
+            airport: (3 6 w);\n\
+            line: [ (1 1) (1 1) ] [ (1 4) (10 4) ] [ (6 1) (6 8) ] [ (2 2) (7 7) ] [ (2 7) (7 2) ];\n";
+        let map = parse_map("ui_test", map_src).unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+        // Add marked, unmarked, and low-fuel airborne planes (including overlapping cell).
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Unmarked,
+            Coord::new(4, 4),
+            5,
+            30,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        ));
+        state.airborne.push(make_plane(
+            1,
+            PlaneKind::Prop,
+            PlaneStatus::Marked,
+            Coord::new(4, 4),
+            7,
+            30,
+            Destination::Exit(0),
+            Destination::Airport(0),
+            false,
+        ));
+        state.airborne.push(make_plane(
+            2,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(8, 5),
+            6,
+            5, // low fuel
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        ));
+
+        // Add ground planes: one waiting at airport, one cleared for takeoff (with Exit origin variant).
+        state.ground.push(make_plane(
+            3,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(3, 6),
+            0,
+            30,
+            Destination::Airport(0),
+            Destination::Exit(1),
+            true,
+        ));
+        let mut cleared_ground = make_plane(
+            4,
+            PlaneKind::Prop,
+            PlaneStatus::Marked,
+            Coord::new(3, 6),
+            0,
+            30,
+            Destination::Exit(0),
+            Destination::Exit(2),
+            true,
+        );
+        cleared_ground.target_altitude = 5;
+        state.ground.push(cleared_ground);
+
+        let mut input = CommandInput::new();
+        let mut cursor = BeaconCursor::new(&state.map);
+        let tick_interval = Duration::from_secs(5);
+        let last_tick = Instant::now();
+
+        // 1. Terminal too small warning.
+        let mut small_buf = Vec::new();
+        draw_screen_with_size(
+            &mut small_buf,
+            20,
+            8,
+            &state,
+            &input,
+            cursor,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let small_out = String::from_utf8(small_buf).unwrap();
+        assert!(small_out.contains("Terminal too small"));
+
+        // 2. Normal size with default status bar.
+        let mut normal_buf = Vec::new();
+        draw_screen_with_size(
+            &mut normal_buf,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let normal_out = String::from_utf8(normal_buf).unwrap();
+        assert!(normal_out.contains("Time:"));
+        assert!(normal_out.contains("Bcn: 0 (next @3)"));
+        assert!(normal_out.contains("Air Traffic Control"));
+        assert!(normal_out.contains("@ A0"));
+        assert!(normal_out.contains("-> 5000ft"));
+        assert!(normal_out.contains("Ready"));
+
+        // 3. Help hint state.
+        input.push_char('?');
+        let mut help_buf = Vec::new();
+        draw_screen_with_size(
+            &mut help_buf,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let help_out = String::from_utf8(help_buf).unwrap();
+        assert!(help_out.contains("a-z (plane)"));
+        assert!(help_out.contains("*/Tab"));
+
+        // 4. Error message state.
+        input.set_error("Invalid altitude");
+        let mut err_buf = Vec::new();
+        draw_screen_with_size(
+            &mut err_buf,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let err_out = String::from_utf8(err_buf).unwrap();
+        assert!(err_out.contains("Invalid altitude"));
+
+        // 5. Beacon cursor mode: valid cell, invalid cell (airport), and error overlay.
+        state.beacon_credits = 1;
+        cursor.active = true;
+        cursor.pos = Coord::new(2, 2);
+        input.clear();
+        let mut cur_valid_buf = Vec::new();
+        draw_screen_with_size(
+            &mut cur_valid_buf,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let cur_valid_out = String::from_utf8(cur_valid_buf).unwrap();
+        assert!(cur_valid_out.contains("PLACE *1"));
+        assert!(cur_valid_out.contains("Valid cell"));
+        assert!(cur_valid_out.contains("Bcn: 1"));
+
+        cursor.pos = Coord::new(3, 6); // Airport 0 -> invalid cell
+        let mut cur_invalid_buf = Vec::new();
+        draw_screen_with_size(
+            &mut cur_invalid_buf,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let cur_invalid_out = String::from_utf8(cur_invalid_buf).unwrap();
+        assert!(cur_invalid_out.contains("Cannot place on airport"));
+
+        input.set_error("Placement blocked");
+        let mut cur_err_buf = Vec::new();
+        draw_screen_with_size(
+            &mut cur_err_buf,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let cur_err_out = String::from_utf8(cur_err_buf).unwrap();
+        assert!(cur_err_out.contains("Placement blocked"));
+        cursor.active = false;
+
+        // 6. Game over banner.
+        state.game_over = Some(GameOverReason::OutOfFuel { plane: 'c' });
+        let mut over_buf = Vec::new();
+        draw_screen_with_size(
+            &mut over_buf,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let over_out = String::from_utf8(over_buf).unwrap();
+        assert!(over_out.contains("GAME OVER:"));
+        assert!(over_out.contains("Final: 0 safe"));
+    }
 }

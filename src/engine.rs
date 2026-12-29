@@ -38,7 +38,9 @@ pub enum BeaconPlacementError {
 impl fmt::Display for BeaconPlacementError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::LimitReached => write!(f, "Beacon limit reached ({}/{})", MAX_OBJECTS, MAX_OBJECTS),
+            Self::LimitReached => {
+                write!(f, "Beacon limit reached ({}/{})", MAX_OBJECTS, MAX_OBJECTS)
+            }
             Self::NoCredits { needed_safe_planes } => {
                 write!(f, "Need {} safe for next beacon", needed_safe_planes)
             }
@@ -118,7 +120,13 @@ impl Plane {
         let fuel_mark = if self.is_low_fuel() { '*' } else { ' ' };
         let cmd = self.info_command_string();
         if cmd.is_empty() {
-            format!("{}{}{}{}:", self.letter(), self.altitude, fuel_mark, self.destination)
+            format!(
+                "{}{}{}{}:",
+                self.letter(),
+                self.altitude,
+                fuel_mark,
+                self.destination
+            )
         } else {
             format!(
                 "{}{}{}{}: {}",
@@ -134,14 +142,36 @@ impl Plane {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GameOverReason {
-    OutOfFuel { plane: char },
-    CrashGround { plane: char },
-    CrashAirportDir { plane: char, airport: usize },
-    WrongAirport { plane: char, airport: usize },
-    WrongExit { plane: char, exit: usize },
-    WrongExitAltitude { plane: char, exit: usize, altitude: i32 },
-    LeftArena { plane: char },
-    Collision { plane1: char, plane2: char },
+    OutOfFuel {
+        plane: char,
+    },
+    CrashGround {
+        plane: char,
+    },
+    CrashAirportDir {
+        plane: char,
+        airport: usize,
+    },
+    WrongAirport {
+        plane: char,
+        airport: usize,
+    },
+    WrongExit {
+        plane: char,
+        exit: usize,
+    },
+    WrongExitAltitude {
+        plane: char,
+        exit: usize,
+        altitude: i32,
+    },
+    LeftArena {
+        plane: char,
+    },
+    Collision {
+        plane1: char,
+        plane2: char,
+    },
 }
 
 impl fmt::Display for GameOverReason {
@@ -409,7 +439,9 @@ impl GameState {
     }
 
     fn schedule_next_plane(&mut self) {
-        let span = (self.map.newplane_interval as usize).saturating_mul(2).max(1);
+        let span = (self.map.newplane_interval as usize)
+            .saturating_mul(2)
+            .max(1);
         let delay = 1 + self.rng.gen_range(span) as u32;
         self.next_plane_tick = self.clock.saturating_add(delay);
     }
@@ -575,17 +607,15 @@ impl GameState {
         if plane_snapshot.on_ground {
             match cmd {
                 PlaneCommand::SetAltitude(alt) => {
-                    if alt <= 0 || alt > MAX_ALTITUDE {
-                        return Err(CommandError::new(
-                            "Waiting planes must be given a takeoff altitude of 1-9",
-                        ));
+                    if !(0..=MAX_ALTITUDE).contains(&alt) {
+                        return Err(CommandError::new("Altitude must be between 0 and 9"));
                     }
                     let p = self.find_plane_mut(plane_letter).unwrap();
                     p.target_altitude = alt;
                     return Ok(());
                 }
                 PlaneCommand::Climb(delta) => {
-                    if delta <= 0 || delta > MAX_ALTITUDE {
+                    if !(0..=MAX_ALTITUDE).contains(&delta) {
                         return Err(CommandError::new("Invalid takeoff climb altitude"));
                     }
                     let p = self.find_plane_mut(plane_letter).unwrap();
@@ -594,7 +624,7 @@ impl GameState {
                 }
                 _ => {
                     return Err(CommandError::new(
-                        "Plane is waiting at airport; can only be told to take off (a1-a9)",
+                        "Plane is waiting at airport; can only be told to take off (a0-a9)",
                     ));
                 }
             }
@@ -642,12 +672,9 @@ impl GameState {
             }
             PlaneCommand::TurnTowards { target, .. } => {
                 let target_pos = self.resolve_nav_target(*target)?;
-                let origin_pos = beacon_pos
-                    .map(|(_, pos)| pos)
-                    .unwrap_or(plane_snapshot.pos);
-                let dir = Direction::towards(origin_pos, target_pos).ok_or_else(|| {
-                    CommandError::new("Plane is already at the target location")
-                })?;
+                let origin_pos = beacon_pos.map(|(_, pos)| pos).unwrap_or(plane_snapshot.pos);
+                let dir = Direction::towards(origin_pos, target_pos)
+                    .ok_or_else(|| CommandError::new("Plane is already at the target location"))?;
                 Some(HeadingCommand::TurnTo(dir))
             }
             _ => None,
@@ -712,15 +739,14 @@ impl GameState {
 
         self.clock = self.clock.saturating_add(1);
 
-        // 1. Launch waiting planes that have been cleared for takeoff.
+        // 1. Launch waiting planes that have been cleared for takeoff before moving airborne planes.
         let mut remaining_ground = Vec::with_capacity(self.ground.len());
-        let mut newly_launched = Vec::new();
         for mut plane in self.ground.drain(..) {
             if plane.target_altitude > 0 {
                 plane.on_ground = false;
-                plane.altitude = 1;
+                // Parity matches current clock so both jets and props climb and clear the runway immediately.
                 plane.move_parity = self.clock % 2;
-                newly_launched.push(plane);
+                self.airborne.push(plane);
             } else {
                 remaining_ground.push(plane);
             }
@@ -728,14 +754,14 @@ impl GameState {
         self.ground = remaining_ground;
 
         // 2. Move airborne planes.
-        let mut next_airborne = Vec::with_capacity(self.airborne.len() + newly_launched.len());
+        let mut next_airborne = Vec::with_capacity(self.airborne.len());
         let mut airborne_iter = std::mem::take(&mut self.airborne).into_iter();
         let mut abort_reason: Option<GameOverReason> = None;
 
         for mut plane in &mut airborne_iter {
             let should_move = match plane.kind {
                 PlaneKind::Jet => true,
-                PlaneKind::Prop => (self.clock + plane.move_parity) % 2 == 0,
+                PlaneKind::Prop => (self.clock + plane.move_parity).is_multiple_of(2),
             };
 
             if !should_move {
@@ -865,7 +891,6 @@ impl GameState {
         }
 
         next_airborne.extend(airborne_iter);
-        next_airborne.extend(newly_launched);
         self.airborne = next_airborne;
 
         if let Some(reason) = abort_reason {

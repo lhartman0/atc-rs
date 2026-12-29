@@ -48,7 +48,10 @@ pub fn data_dir() -> PathBuf {
     }
     if let Ok(home) = env::var("HOME") {
         if !home.is_empty() {
-            return PathBuf::from(home).join(".local").join("share").join("atc-rs");
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("atc-rs");
         }
     }
     PathBuf::from(".atc-rs")
