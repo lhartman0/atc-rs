@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::queue;
-use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor};
-use crossterm::terminal::{
-    self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+use crossterm::style::{
+    Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
 };
+use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 
 use crate::command::{CommandInput, SubmitOutcome};
 use crate::engine::{GameState, Plane};
@@ -77,9 +77,9 @@ fn build_radar_cells(state: &GameState) -> Vec<Vec<RadarCell>> {
         grid[0][x] = RadarCell::new('-', '-', CellStyle::Border);
         grid[h - 1][x] = RadarCell::new('-', '-', CellStyle::Border);
     }
-    for y in 0..h {
-        grid[y][0] = RadarCell::new('|', ' ', CellStyle::Border);
-        grid[y][w - 1] = RadarCell::new('|', ' ', CellStyle::Border);
+    for row in &mut grid {
+        row[0] = RadarCell::new('|', ' ', CellStyle::Border);
+        row[w - 1] = RadarCell::new('|', ' ', CellStyle::Border);
     }
     grid[0][0] = RadarCell::new('+', '-', CellStyle::Border);
     grid[0][w - 1] = RadarCell::new('+', ' ', CellStyle::Border);
@@ -124,7 +124,11 @@ fn build_radar_cells(state: &GameState) -> Vec<Vec<RadarCell>> {
         let x = exit.pos.x as usize;
         let y = exit.pos.y as usize;
         let pad = if y == 0 || y == h - 1 {
-            if x == w - 1 { ' ' } else { '-' }
+            if x == w - 1 {
+                ' '
+            } else {
+                '-'
+            }
         } else {
             ' '
         };
@@ -151,7 +155,11 @@ fn build_radar_cells(state: &GameState) -> Vec<Vec<RadarCell>> {
     let mut planes: Vec<&Plane> = state.airborne.iter().collect();
     planes.sort_by_key(|p| {
         (
-            if p.status == PlaneStatus::Marked { 1 } else { 0 },
+            if p.status == PlaneStatus::Marked {
+                1
+            } else {
+                0
+            },
             p.altitude,
         )
     });
@@ -204,21 +212,48 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
     let mut stdout = io::stdout();
 
     let mut input = CommandInput::new();
-    let mut last_status = format!("Arena: {} (update every {}s)", state.map.name, state.map.update_secs);
+    let mut last_status = format!(
+        "Arena: {} (update every {}s)",
+        state.map.name, state.map.update_secs
+    );
     let session_start = Instant::now();
     let mut last_tick = Instant::now();
     let tick_interval = Duration::from_secs(state.map.update_secs.max(1));
     let mut quit_early = false;
 
-    draw_screen(&mut stdout, &state, &input, &last_status, tick_interval, last_tick)?;
+    draw_screen(
+        &mut stdout,
+        &state,
+        &input,
+        &last_status,
+        tick_interval,
+        last_tick,
+    )?;
 
     loop {
         if state.is_over() {
-            draw_screen(&mut stdout, &state, &input, &last_status, tick_interval, last_tick)?;
+            draw_screen(
+                &mut stdout,
+                &state,
+                &input,
+                &last_status,
+                tick_interval,
+                last_tick,
+            )?;
             // Wait for user acknowledgement on game over.
-            if let Event::Key(KeyEvent { code, modifiers, .. }) = event::read()? {
-                let is_exit = matches!(code, KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc | KeyCode::Char(' '))
-                    || (code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL));
+            if let Event::Key(KeyEvent {
+                code, modifiers, ..
+            }) = event::read()?
+            {
+                let is_exit = matches!(
+                    code,
+                    KeyCode::Enter
+                        | KeyCode::Char('q')
+                        | KeyCode::Char('Q')
+                        | KeyCode::Esc
+                        | KeyCode::Char(' ')
+                ) || (code == KeyCode::Char('c')
+                    && modifiers.contains(KeyModifiers::CONTROL));
                 if is_exit {
                     break;
                 }
@@ -244,11 +279,25 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
                         quit_early = true;
                         break;
                     }
-                    draw_screen(&mut stdout, &state, &input, &last_status, tick_interval, last_tick)?;
+                    draw_screen(
+                        &mut stdout,
+                        &state,
+                        &input,
+                        &last_status,
+                        tick_interval,
+                        last_tick,
+                    )?;
                 }
                 Event::Resize(_, _) => {
                     queue!(stdout, Clear(ClearType::All))?;
-                    draw_screen(&mut stdout, &state, &input, &last_status, tick_interval, last_tick)?;
+                    draw_screen(
+                        &mut stdout,
+                        &state,
+                        &input,
+                        &last_status,
+                        tick_interval,
+                        last_tick,
+                    )?;
                 }
                 _ => {}
             }
@@ -257,7 +306,14 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
         if !state.is_over() && last_tick.elapsed() >= tick_interval {
             state.step();
             last_tick = Instant::now();
-            draw_screen(&mut stdout, &state, &input, &last_status, tick_interval, last_tick)?;
+            draw_screen(
+                &mut stdout,
+                &state,
+                &input,
+                &last_status,
+                tick_interval,
+                last_tick,
+            )?;
         }
     }
 
@@ -376,13 +432,25 @@ fn draw_screen(
                     queue!(out, SetForegroundColor(Color::Blue))?;
                 }
                 CellStyle::Exit => {
-                    queue!(out, SetForegroundColor(Color::Yellow), SetAttribute(Attribute::Bold))?;
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Yellow),
+                        SetAttribute(Attribute::Bold)
+                    )?;
                 }
                 CellStyle::Beacon => {
-                    queue!(out, SetForegroundColor(Color::Cyan), SetAttribute(Attribute::Bold))?;
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Cyan),
+                        SetAttribute(Attribute::Bold)
+                    )?;
                 }
                 CellStyle::Airport => {
-                    queue!(out, SetForegroundColor(Color::Green), SetAttribute(Attribute::Bold))?;
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Green),
+                        SetAttribute(Attribute::Bold)
+                    )?;
                 }
                 CellStyle::PlaneMarked => {
                     queue!(
@@ -445,7 +513,11 @@ fn draw_screen(
         let line = p.info_line();
         queue!(out, MoveTo(info_col, row_cursor))?;
         if p.is_low_fuel() {
-            queue!(out, SetForegroundColor(Color::Red), SetAttribute(Attribute::Bold))?;
+            queue!(
+                out,
+                SetForegroundColor(Color::Red),
+                SetAttribute(Attribute::Bold)
+            )?;
         } else if p.status != PlaneStatus::Marked {
             queue!(out, SetForegroundColor(Color::DarkGrey))?;
         }
@@ -520,7 +592,11 @@ fn draw_screen(
         let prompt = format!("> {}_", input.display_text());
         queue!(out, MoveTo(0, input_row))?;
         if input.error_message.is_some() {
-            queue!(out, SetAttribute(Attribute::Underlined), SetForegroundColor(Color::Red))?;
+            queue!(
+                out,
+                SetAttribute(Attribute::Underlined),
+                SetForegroundColor(Color::Red)
+            )?;
         }
         queue!(out, Print(truncate(&prompt, input_w)), ResetColor)?;
 

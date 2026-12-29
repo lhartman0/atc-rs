@@ -51,8 +51,14 @@ fn map_parser_rejects_invalid_definitions_and_geometry() {
 
 #[test]
 fn direction_arithmetic_and_towards_all_8_sectors() {
-    assert_eq!(Direction::NORTH.step_toward(Direction::SOUTH), Direction::EAST);
-    assert_eq!(Direction::NORTH.step_toward(Direction::WEST), Direction::WEST);
+    assert_eq!(
+        Direction::NORTH.step_toward(Direction::SOUTH),
+        Direction::EAST
+    );
+    assert_eq!(
+        Direction::NORTH.step_toward(Direction::WEST),
+        Direction::WEST
+    );
     assert_eq!(
         Direction::NORTH.step_toward(Direction::SOUTH_WEST),
         Direction::WEST
@@ -63,14 +69,38 @@ fn direction_arithmetic_and_towards_all_8_sectors() {
     );
 
     let origin = Coord::new(10, 10);
-    assert_eq!(Direction::towards(origin, Coord::new(10, 5)), Some(Direction::NORTH));
-    assert_eq!(Direction::towards(origin, Coord::new(15, 5)), Some(Direction::NORTH_EAST));
-    assert_eq!(Direction::towards(origin, Coord::new(15, 10)), Some(Direction::EAST));
-    assert_eq!(Direction::towards(origin, Coord::new(15, 15)), Some(Direction::SOUTH_EAST));
-    assert_eq!(Direction::towards(origin, Coord::new(10, 15)), Some(Direction::SOUTH));
-    assert_eq!(Direction::towards(origin, Coord::new(5, 15)), Some(Direction::SOUTH_WEST));
-    assert_eq!(Direction::towards(origin, Coord::new(5, 10)), Some(Direction::WEST));
-    assert_eq!(Direction::towards(origin, Coord::new(5, 5)), Some(Direction::NORTH_WEST));
+    assert_eq!(
+        Direction::towards(origin, Coord::new(10, 5)),
+        Some(Direction::NORTH)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(15, 5)),
+        Some(Direction::NORTH_EAST)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(15, 10)),
+        Some(Direction::EAST)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(15, 15)),
+        Some(Direction::SOUTH_EAST)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(10, 15)),
+        Some(Direction::SOUTH)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(5, 15)),
+        Some(Direction::SOUTH_WEST)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(5, 10)),
+        Some(Direction::WEST)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(5, 5)),
+        Some(Direction::NORTH_WEST)
+    );
     assert_eq!(Direction::towards(origin, origin), None);
 }
 
@@ -132,7 +162,10 @@ fn command_parser_matches_all_bsd_manpage_examples() {
     );
 
     // 6. xi -> Plane X: ignore
-    assert_eq!(CommandInput::parse_str("xi"), Ok(('x', PlaneCommand::Ignore)));
+    assert_eq!(
+        CommandInput::parse_str("xi"),
+        Ok(('x', PlaneCommand::Ignore))
+    );
 
     // Extra forms: @ alias, hard turns, circle left @ beacon, tt* alias
     assert_eq!(

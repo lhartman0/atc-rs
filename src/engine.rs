@@ -82,7 +82,13 @@ impl Plane {
         let fuel_mark = if self.is_low_fuel() { '*' } else { ' ' };
         let cmd = self.info_command_string();
         if cmd.is_empty() {
-            format!("{}{}{}{}:", self.letter(), self.altitude, fuel_mark, self.destination)
+            format!(
+                "{}{}{}{}:",
+                self.letter(),
+                self.altitude,
+                fuel_mark,
+                self.destination
+            )
         } else {
             format!(
                 "{}{}{}{}: {}",
@@ -98,14 +104,36 @@ impl Plane {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GameOverReason {
-    OutOfFuel { plane: char },
-    CrashGround { plane: char },
-    CrashAirportDir { plane: char, airport: usize },
-    WrongAirport { plane: char, airport: usize },
-    WrongExit { plane: char, exit: usize },
-    WrongExitAltitude { plane: char, exit: usize, altitude: i32 },
-    LeftArena { plane: char },
-    Collision { plane1: char, plane2: char },
+    OutOfFuel {
+        plane: char,
+    },
+    CrashGround {
+        plane: char,
+    },
+    CrashAirportDir {
+        plane: char,
+        airport: usize,
+    },
+    WrongAirport {
+        plane: char,
+        airport: usize,
+    },
+    WrongExit {
+        plane: char,
+        exit: usize,
+    },
+    WrongExitAltitude {
+        plane: char,
+        exit: usize,
+        altitude: i32,
+    },
+    LeftArena {
+        plane: char,
+    },
+    Collision {
+        plane1: char,
+        plane2: char,
+    },
 }
 
 impl fmt::Display for GameOverReason {
@@ -287,7 +315,9 @@ impl GameState {
     }
 
     fn schedule_next_plane(&mut self) {
-        let span = (self.map.newplane_interval as usize).saturating_mul(2).max(1);
+        let span = (self.map.newplane_interval as usize)
+            .saturating_mul(2)
+            .max(1);
         let delay = 1 + self.rng.gen_range(span) as u32;
         self.next_plane_tick = self.clock.saturating_add(delay);
     }
@@ -454,9 +484,7 @@ impl GameState {
             match cmd {
                 PlaneCommand::SetAltitude(alt) => {
                     if !(0..=MAX_ALTITUDE).contains(&alt) {
-                        return Err(CommandError::new(
-                            "Altitude must be between 0 and 9",
-                        ));
+                        return Err(CommandError::new("Altitude must be between 0 and 9"));
                     }
                     let p = self.find_plane_mut(plane_letter).unwrap();
                     p.target_altitude = alt;
@@ -520,12 +548,9 @@ impl GameState {
             }
             PlaneCommand::TurnTowards { target, .. } => {
                 let target_pos = self.resolve_nav_target(*target)?;
-                let origin_pos = beacon_pos
-                    .map(|(_, pos)| pos)
-                    .unwrap_or(plane_snapshot.pos);
-                let dir = Direction::towards(origin_pos, target_pos).ok_or_else(|| {
-                    CommandError::new("Plane is already at the target location")
-                })?;
+                let origin_pos = beacon_pos.map(|(_, pos)| pos).unwrap_or(plane_snapshot.pos);
+                let dir = Direction::towards(origin_pos, target_pos)
+                    .ok_or_else(|| CommandError::new("Plane is already at the target location"))?;
                 Some(HeadingCommand::TurnTo(dir))
             }
             _ => None,
@@ -612,7 +637,7 @@ impl GameState {
         for mut plane in &mut airborne_iter {
             let should_move = match plane.kind {
                 PlaneKind::Jet => true,
-                PlaneKind::Prop => (self.clock + plane.move_parity) % 2 == 0,
+                PlaneKind::Prop => (self.clock + plane.move_parity).is_multiple_of(2),
             };
 
             if !should_move {
