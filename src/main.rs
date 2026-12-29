@@ -1,12 +1,12 @@
 use std::env;
+use std::io;
 use std::process;
 
 use atc_rs::engine::GameState;
 use atc_rs::map::{builtin_game_names, resolve_map};
 use atc_rs::rng::Rng;
 use atc_rs::score::{
-    current_username, data_dir, default_score_path, format_score_table, load_scores, record_score,
-    ScoreEntry,
+    current_username, data_dir, default_score_path, finish_game, format_score_table, load_scores,
 };
 use atc_rs::ui;
 
@@ -158,32 +158,20 @@ fn main() {
 
     match ui::run_interactive(state) {
         Ok(res) => {
-            if let Some(reason) = &res.reason {
-                println!("{}", reason);
-            }
-            if res.beacons_added > 0 {
-                println!(
-                    "Game '{}': {} plane(s) safe in {} ticks ({} beacon(s) added).",
-                    game_name, res.safe_planes, res.time_ticks, res.beacons_added
-                );
-            } else {
-                println!(
-                    "Game '{}': {} plane(s) safe in {} ticks.",
-                    game_name, res.safe_planes, res.time_ticks
-                );
-            }
-
-            if is_official && !res.quit_early {
-                let entry = ScoreEntry {
-                    user: current_username(),
-                    game: res.score_game_name,
-                    safe_planes: res.safe_planes,
-                    time_ticks: res.time_ticks,
-                    real_secs: res.real_secs,
-                };
-                if let Err(err) = record_score(&default_score_path(), entry) {
-                    eprintln!("Warning: could not save score: {}", err);
-                }
+            let score_path = default_score_path();
+            let mut stdout = io::stdout();
+            let mut stderr = io::stderr();
+            if let Err(err) = finish_game(
+                &game_name,
+                is_official,
+                res,
+                &score_path,
+                current_username(),
+                &mut stdout,
+                &mut stderr,
+            ) {
+                eprintln!("Output error: {}", err);
+                process::exit(1);
             }
         }
         Err(err) => {
