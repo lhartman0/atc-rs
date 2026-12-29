@@ -115,7 +115,7 @@ impl CommandInput {
     /// Context-sensitive `?` completion string for the current state.
     pub fn available_help(&self) -> &'static str {
         match self.current().state {
-            ParserState::Plane => "a-z (plane letter) | <Enter> fast-forward | Ctrl-C quit",
+            ParserState::Plane => "a-z (plane) | */Tab place beacon | <Enter> tick | Ctrl-C quit",
             ParserState::Action => "a(ltitude) c(ircle) t(urn) m(ark) i(gnore) u(nmark)",
             ParserState::AltMode => "0-9 (feet x1000) c/+ (climb) d/- (descend)",
             ParserState::AltRel { .. } => "0-9 (relative feet x1000)",

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::map::AirspaceMap;
+use crate::map::{AirspaceMap, Beacon, MAX_OBJECTS};
 use crate::rng::Rng;
 use crate::types::{
     CircleDir, Coord, DelayedCommand, Destination, Direction, HeadingCommand, NavTarget, PlaneKind,
@@ -12,6 +12,42 @@ pub const ENTRY_ALTITUDE: i32 = 7;
 pub const EXIT_ALTITUDE: i32 = 9;
 pub const LOW_FUEL_THRESHOLD: i32 = 15;
 pub const MAX_PLANES: usize = 26;
+pub const INITIAL_BEACON_COST: u32 = 3;
+
+/// Cumulative safe planes required to earn the next beacon credit (`earned_count` already earned).
+///
+/// Doubling increment starting at 3 (+3, +6, +12, +24, ...), giving cumulative
+/// milestones at 3, 9, 21, 45, 93, ... (`3 * (2^n - 1)` for `n = earned_count + 1`).
+pub const fn beacon_milestone(earned_count: u32) -> u32 {
+    let shift = earned_count.saturating_add(1);
+    match 1u32.checked_shl(shift) {
+        Some(pow) => INITIAL_BEACON_COST.saturating_mul(pow - 1),
+        None => u32::MAX,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeaconPlacementError {
+    LimitReached,
+    NoCredits { needed_safe_planes: u32 },
+    OnBorder,
+    OccupiedByBeacon(usize),
+    OccupiedByAirport(usize),
+}
+
+impl fmt::Display for BeaconPlacementError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LimitReached => write!(f, "Beacon limit reached ({}/{})", MAX_OBJECTS, MAX_OBJECTS),
+            Self::NoCredits { needed_safe_planes } => {
+                write!(f, "Need {} safe for next beacon", needed_safe_planes)
+            }
+            Self::OnBorder => write!(f, "Must be inside radar border"),
+            Self::OccupiedByBeacon(idx) => write!(f, "Cell already has beacon #{}", idx),
+            Self::OccupiedByAirport(idx) => write!(f, "Cannot place on airport #{}", idx),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plane {
@@ -199,6 +235,9 @@ pub struct GameState {
     pub rng: Rng,
     pub clock: u32,
     pub safe_planes: u32,
+    pub beacon_credits: usize,
+    pub beacons_earned: u32,
+    pub beacons_added: usize,
     pub next_plane_tick: u32,
     pub next_plane_id: u8,
     pub airborne: Vec<Plane>,
@@ -213,6 +252,9 @@ impl GameState {
             rng,
             clock: 0,
             safe_planes: 0,
+            beacon_credits: 0,
+            beacons_earned: 0,
+            beacons_added: 0,
             next_plane_tick: 0,
             next_plane_id: 0,
             airborne: Vec::new(),
@@ -232,6 +274,9 @@ impl GameState {
             rng,
             clock: 0,
             safe_planes: 0,
+            beacon_credits: 0,
+            beacons_earned: 0,
+            beacons_added: 0,
             next_plane_tick: u32::MAX,
             next_plane_id: 0,
             airborne: Vec::new(),
@@ -242,6 +287,83 @@ impl GameState {
 
     pub fn is_over(&self) -> bool {
         self.game_over.is_some()
+    }
+
+    /// Remaining open beacon slots after accounting for both placed beacons and held credits.
+    pub fn remaining_earnable_beacons(&self) -> usize {
+        MAX_OBJECTS.saturating_sub(self.map.beacons.len() + self.beacon_credits)
+    }
+
+    /// Safe-plane milestone for earning the next beacon credit, or `None` if already at max capacity.
+    pub fn next_beacon_milestone(&self) -> Option<u32> {
+        if self.remaining_earnable_beacons() == 0 {
+            None
+        } else {
+            Some(beacon_milestone(self.beacons_earned))
+        }
+    }
+
+    /// Check whether the player can currently enter beacon-placement mode.
+    pub fn can_enter_beacon_mode(&self) -> Result<(), BeaconPlacementError> {
+        if self.map.beacons.len() >= MAX_OBJECTS {
+            return Err(BeaconPlacementError::LimitReached);
+        }
+        if self.beacon_credits == 0 {
+            let needed = self
+                .next_beacon_milestone()
+                .map(|m| m.saturating_sub(self.safe_planes))
+                .unwrap_or(0);
+            return Err(BeaconPlacementError::NoCredits {
+                needed_safe_planes: needed,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate whether `pos` is a legal cell for a new beacon.
+    pub fn validate_beacon_pos(&self, pos: Coord) -> Result<(), BeaconPlacementError> {
+        if !self.map.is_inside_strict(pos) {
+            return Err(BeaconPlacementError::OnBorder);
+        }
+        if let Some(idx) = self.map.beacon_at(pos) {
+            return Err(BeaconPlacementError::OccupiedByBeacon(idx));
+        }
+        if let Some(idx) = self.map.airport_at(pos) {
+            return Err(BeaconPlacementError::OccupiedByAirport(idx));
+        }
+        Ok(())
+    }
+
+    /// Spend one earned beacon credit and place a new beacon at `pos`. Returns the new beacon index.
+    pub fn place_beacon(&mut self, pos: Coord) -> Result<usize, BeaconPlacementError> {
+        self.can_enter_beacon_mode()?;
+        self.validate_beacon_pos(pos)?;
+        let idx = self.map.beacons.len();
+        self.map.beacons.push(Beacon { pos });
+        self.beacon_credits -= 1;
+        self.beacons_added += 1;
+        Ok(idx)
+    }
+
+    /// Game name recorded in the high-score table (tagged with `+Nb` if beacons were added).
+    pub fn score_game_name(&self) -> String {
+        if self.beacons_added == 0 {
+            self.map.name.clone()
+        } else {
+            format!("{}+{}b", self.map.name, self.beacons_added)
+        }
+    }
+
+    fn record_safe_plane(&mut self) {
+        self.safe_planes += 1;
+        while let Some(milestone) = self.next_beacon_milestone() {
+            if self.safe_planes >= milestone {
+                self.beacon_credits += 1;
+                self.beacons_earned += 1;
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn find_plane(&self, letter: char) -> Option<&Plane> {
@@ -695,7 +817,7 @@ impl GameState {
                         break;
                     }
                     // Safe landing!
-                    self.safe_planes += 1;
+                    self.record_safe_plane();
                     continue;
                 } else {
                     let letter = plane.letter();
@@ -729,7 +851,7 @@ impl GameState {
                         break;
                     }
                     // Safe exit!
-                    self.safe_planes += 1;
+                    self.record_safe_plane();
                     continue;
                 } else {
                     let letter = plane.letter();

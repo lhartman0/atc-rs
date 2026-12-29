@@ -154,15 +154,22 @@ fn main() {
             if let Some(reason) = &res.reason {
                 println!("{}", reason);
             }
-            println!(
-                "Game '{}': {} plane(s) safe in {} ticks.",
-                game_name, res.safe_planes, res.time_ticks
-            );
+            if res.beacons_added > 0 {
+                println!(
+                    "Game '{}': {} plane(s) safe in {} ticks ({} beacon(s) added).",
+                    game_name, res.safe_planes, res.time_ticks, res.beacons_added
+                );
+            } else {
+                println!(
+                    "Game '{}': {} plane(s) safe in {} ticks.",
+                    game_name, res.safe_planes, res.time_ticks
+                );
+            }
 
             if is_official && !res.quit_early {
                 let entry = ScoreEntry {
                     user: current_username(),
-                    game: game_name,
+                    game: res.score_game_name,
                     safe_planes: res.safe_planes,
                     time_ticks: res.time_ticks,
                     real_secs: res.real_secs,

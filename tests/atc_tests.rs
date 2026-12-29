@@ -2,7 +2,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use atc_rs::command::{CommandInput, SubmitOutcome};
 use atc_rs::engine::{
-    GameOverReason, GameState, Plane, PlaneCommand, ENTRY_ALTITUDE, LOW_FUEL_THRESHOLD,
+    beacon_milestone, BeaconPlacementError, GameOverReason, GameState, Plane, PlaneCommand,
+    ENTRY_ALTITUDE, LOW_FUEL_THRESHOLD,
 };
 use atc_rs::map::{builtin_game_names, load_builtin_map, parse_map, BUILTIN_GAMES};
 use atc_rs::rng::Rng;
@@ -10,7 +11,7 @@ use atc_rs::score::{format_score_table, load_scores, record_score, ScoreEntry};
 use atc_rs::types::{
     CircleDir, Coord, Destination, Direction, HeadingCommand, NavTarget, PlaneKind, PlaneStatus,
 };
-use atc_rs::ui::render_radar_plain;
+use atc_rs::ui::{render_radar_plain, screen_to_radar_coord};
 
 #[test]
 fn all_15_classic_bsd_maps_parse_and_validate() {
@@ -562,4 +563,186 @@ fn radar_plain_render_and_score_persistence() {
     assert!(table.contains("Killer"));
 
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+fn exit_one_plane_safely(state: &mut GameState, exit_idx: usize, pos: Coord, dir: Direction) {
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        pos,
+        dir,
+        9,
+        Destination::Exit(exit_idx),
+        false,
+    ));
+    state.step();
+    assert!(!state.is_over(), "plane should exit cleanly");
+}
+
+#[test]
+fn beacon_milestones_follow_exponential_curve() {
+    assert_eq!(beacon_milestone(0), 3);
+    assert_eq!(beacon_milestone(1), 9);
+    assert_eq!(beacon_milestone(2), 21);
+    assert_eq!(beacon_milestone(3), 45);
+    assert_eq!(beacon_milestone(4), 93);
+}
+
+#[test]
+fn earning_and_stacking_beacon_credits_via_safe_planes() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+    let mut state = GameState::new_empty(map, Rng::from_seed(7));
+
+    assert_eq!(state.beacon_credits, 0);
+    assert_eq!(state.next_beacon_milestone(), Some(3));
+    assert_eq!(
+        state.can_enter_beacon_mode(),
+        Err(BeaconPlacementError::NoCredits {
+            needed_safe_planes: 3
+        })
+    );
+
+    // Exit 2 in `default` is (29, 7); place plane at (28, 7) heading East at alt 9.
+    for _ in 0..2 {
+        exit_one_plane_safely(&mut state, 2, Coord::new(28, 7), Direction::EAST);
+    }
+    assert_eq!(state.safe_planes, 2);
+    assert_eq!(state.beacon_credits, 0);
+    assert_eq!(
+        state.can_enter_beacon_mode(),
+        Err(BeaconPlacementError::NoCredits {
+            needed_safe_planes: 1
+        })
+    );
+
+    // 3rd safe plane awards 1st beacon credit; next milestone jumps to 9 (+6).
+    exit_one_plane_safely(&mut state, 2, Coord::new(28, 7), Direction::EAST);
+    assert_eq!(state.safe_planes, 3);
+    assert_eq!(state.beacon_credits, 1);
+    assert_eq!(state.next_beacon_milestone(), Some(9));
+    assert!(state.can_enter_beacon_mode().is_ok());
+
+    // Without spending the 1st credit, guide 6 more planes -> credits stack to 2 at 9 safe planes.
+    for _ in 0..6 {
+        exit_one_plane_safely(&mut state, 2, Coord::new(28, 7), Direction::EAST);
+    }
+    assert_eq!(state.safe_planes, 9);
+    assert_eq!(state.beacon_credits, 2);
+    assert_eq!(state.next_beacon_milestone(), Some(21));
+}
+
+#[test]
+fn beacon_placement_rules_and_immediate_command_usability() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+    let mut state = GameState::new_empty(map, Rng::from_seed(7));
+    assert_eq!(state.score_game_name(), "default");
+
+    // Earn 2 credits (9 safe planes).
+    for _ in 0..9 {
+        exit_one_plane_safely(&mut state, 2, Coord::new(28, 7), Direction::EAST);
+    }
+    assert_eq!(state.beacon_credits, 2);
+
+    // Disallowed cells: border, existing beacon 0 (12, 7), airport 0 (20, 15).
+    assert_eq!(
+        state.place_beacon(Coord::new(0, 5)),
+        Err(BeaconPlacementError::OnBorder)
+    );
+    assert_eq!(
+        state.place_beacon(Coord::new(12, 7)),
+        Err(BeaconPlacementError::OccupiedByBeacon(0))
+    );
+    assert_eq!(
+        state.place_beacon(Coord::new(20, 15)),
+        Err(BeaconPlacementError::OccupiedByAirport(0))
+    );
+    assert_eq!(state.beacon_credits, 2);
+
+    // Allowed on a guide line even with an airborne plane overhead!
+    // Default map has a horizontal line [ (13, 7) (28, 7) ].
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(18, 7),
+        Direction::EAST,
+        5,
+        Destination::Exit(4),
+        false,
+    ));
+    let new_idx = state.place_beacon(Coord::new(18, 7)).unwrap();
+    assert_eq!(new_idx, 2);
+    assert_eq!(state.beacon_credits, 1);
+    assert_eq!(state.beacons_added, 1);
+    assert_eq!(state.score_game_name(), "default+1b");
+
+    // Delayed command on the freshly placed beacon #2 works immediately.
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at_beacon: Some(2),
+            },
+        )
+        .unwrap();
+    state.step(); // triggers turn South at (18, 7) and moves to (18, 8)
+    let p = state.find_plane('a').unwrap();
+    assert_eq!(p.pos, Coord::new(18, 8));
+    assert_eq!(p.dir, Direction::SOUTH);
+
+    // Now that plane moved off (18, 7), radar renders `*2` at col 36..38 on row 7.
+    let radar = render_radar_plain(&state);
+    assert_eq!(&radar[7][36..38], "*2");
+
+    // Placing a second beacon updates score tag to `default+2b`.
+    assert_eq!(state.place_beacon(Coord::new(5, 5)), Ok(3));
+    assert_eq!(state.beacon_credits, 0);
+    assert_eq!(state.score_game_name(), "default+2b");
+}
+
+#[test]
+fn full_ten_beacon_map_caps_credits_and_placement() {
+    // `box` starts with 10 beacons (0..9).
+    let box_map = load_builtin_map("box").unwrap().unwrap();
+    assert_eq!(box_map.beacons.len(), 10);
+    let mut box_state = GameState::new_empty(box_map, Rng::from_seed(3));
+
+    assert_eq!(box_state.remaining_earnable_beacons(), 0);
+    assert_eq!(box_state.next_beacon_milestone(), None);
+    assert_eq!(
+        box_state.can_enter_beacon_mode(),
+        Err(BeaconPlacementError::LimitReached)
+    );
+
+    // Exit 3 in `box` is (28, 10). Guiding 3 planes should NOT award unusable credits.
+    for _ in 0..3 {
+        exit_one_plane_safely(&mut box_state, 3, Coord::new(27, 10), Direction::EAST);
+    }
+    assert_eq!(box_state.safe_planes, 3);
+    assert_eq!(box_state.beacon_credits, 0);
+
+    // `airports` starts with 9 beacons -> can earn at most 1 credit.
+    let airports_map = load_builtin_map("airports").unwrap().unwrap();
+    assert_eq!(airports_map.beacons.len(), 9);
+    let mut ap_state = GameState::new_empty(airports_map, Rng::from_seed(3));
+    assert_eq!(ap_state.next_beacon_milestone(), Some(3));
+
+    // Exit 0 in `airports` is (13, 0). Guide 9 planes -> earns only 1 credit, then caps out.
+    for _ in 0..9 {
+        exit_one_plane_safely(&mut ap_state, 0, Coord::new(13, 1), Direction::NORTH);
+    }
+    assert_eq!(ap_state.safe_planes, 9);
+    assert_eq!(ap_state.beacon_credits, 1);
+    assert_eq!(ap_state.next_beacon_milestone(), None);
+}
+
+#[test]
+fn screen_to_radar_coord_maps_clicks_accurately() {
+    let map = load_builtin_map("easy").unwrap().unwrap(); // 15x15 -> 30 cols x 15 rows
+    assert_eq!(screen_to_radar_coord(&map, 0, 0), Some(Coord::new(0, 0)));
+    assert_eq!(screen_to_radar_coord(&map, 14, 8), Some(Coord::new(7, 8)));
+    assert_eq!(screen_to_radar_coord(&map, 15, 8), Some(Coord::new(7, 8)));
+    assert_eq!(screen_to_radar_coord(&map, 29, 14), Some(Coord::new(14, 14)));
+    assert_eq!(screen_to_radar_coord(&map, 30, 14), None);
+    assert_eq!(screen_to_radar_coord(&map, 10, 15), None);
 }
