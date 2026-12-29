@@ -820,6 +820,70 @@ fn full_ten_beacon_map_caps_credits_and_placement() {
 }
 
 #[test]
+fn classic_mode_disables_earned_live_beacons() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+    let initial_beacons = map.beacons.len();
+    let mut state = GameState::new_empty(map, Rng::from_seed(7)).with_classic_mode(true);
+
+    assert!(state.classic_mode);
+    assert_eq!(state.remaining_earnable_beacons(), 0);
+    assert_eq!(state.next_beacon_milestone(), None);
+    assert_eq!(
+        state.can_enter_beacon_mode(),
+        Err(BeaconPlacementError::Disabled)
+    );
+    assert!(format!("{}", BeaconPlacementError::Disabled).contains("classic mode"));
+
+    // Guiding 10 safe planes awards no live beacon credits.
+    for _ in 0..10 {
+        exit_one_plane_safely(&mut state, 2, Coord::new(28, 7), Direction::EAST);
+    }
+    assert_eq!(state.safe_planes, 10);
+    assert_eq!(state.beacon_credits, 0);
+    assert_eq!(state.beacons_earned, 0);
+    assert_eq!(state.beacons_added, 0);
+    assert_eq!(state.map.beacons.len(), initial_beacons);
+    assert_eq!(state.score_game_name(), "default");
+
+    // Placement stays blocked even if credits were nonzero.
+    state.beacon_credits = 1;
+    assert_eq!(
+        state.place_beacon(Coord::new(5, 5)),
+        Err(BeaconPlacementError::Disabled)
+    );
+    assert_eq!(state.map.beacons.len(), initial_beacons);
+
+    // Pre-existing map beacons (e.g. beacon #0 at (12, 7)) still work for delayed commands.
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(11, 7),
+        Direction::EAST,
+        5,
+        Destination::Exit(4),
+        false,
+    ));
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap();
+    state.step(); // arrives at (12, 7)
+    state.step(); // executes delayed turn South
+    let p = state.find_plane('a').unwrap();
+    assert_eq!(p.pos, Coord::new(12, 8));
+    assert_eq!(p.dir, Direction::SOUTH);
+
+    // CommandInput in classic mode omits live-beacon placement from `?` help.
+    let classic_input = CommandInput::new().with_classic_mode(true);
+    assert!(!classic_input.available_help().contains("*/Tab"));
+}
+
+#[test]
 fn screen_to_radar_coord_maps_clicks_accurately() {
     let map = load_builtin_map("easy").unwrap().unwrap(); // 15x15 -> 30 cols x 15 rows
     assert_eq!(screen_to_radar_coord(&map, 0, 0), Some(Coord::new(0, 0)));
@@ -841,7 +905,9 @@ fn cli_binary_non_interactive_flags_and_errors() {
 
     let help = Command::new(bin).arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stderr).contains("usage:"));
+    let help_err = String::from_utf8_lossy(&help.stderr);
+    assert!(help_err.contains("usage:"));
+    assert!(help_err.contains("-c, --classic"));
 
     let version = Command::new(bin).arg("--version").output().unwrap();
     assert!(version.status.success());

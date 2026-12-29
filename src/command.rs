@@ -43,6 +43,7 @@ struct Frame {
 #[derive(Debug, Clone)]
 pub struct CommandInput {
     stack: Vec<Frame>,
+    pub classic_mode: bool,
     pub help_hint: Option<String>,
     pub error_message: Option<String>,
 }
@@ -72,9 +73,15 @@ impl CommandInput {
                 plane: None,
                 command: None,
             }],
+            classic_mode: false,
             help_hint: None,
             error_message: None,
         }
+    }
+
+    pub fn with_classic_mode(mut self, classic: bool) -> Self {
+        self.classic_mode = classic;
+        self
     }
 
     pub fn clear(&mut self) {
@@ -115,7 +122,13 @@ impl CommandInput {
     /// Context-sensitive `?` completion string for the current state.
     pub fn available_help(&self) -> &'static str {
         match self.current().state {
-            ParserState::Plane => "a-z (plane) | */Tab place beacon | <Enter> tick | Ctrl-C quit",
+            ParserState::Plane => {
+                if self.classic_mode {
+                    "a-z (plane) | <Enter> tick | Ctrl-C quit"
+                } else {
+                    "a-z (plane) | */Tab place beacon | <Enter> tick | Ctrl-C quit"
+                }
+            }
             ParserState::Action => "a(ltitude) c(ircle) t(urn) m(ark) i(gnore) u(nmark)",
             ParserState::AltMode => "0-9 (feet x1000) c/+ (climb) d/- (descend)",
             ParserState::AltRel { .. } => "0-9 (relative feet x1000)",
