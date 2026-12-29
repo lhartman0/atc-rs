@@ -178,3 +178,51 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<CliOptions, String> {
+        parse_args(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn parse_args_handles_valid_flags_and_values() {
+        let empty = parse(&["atc"]).unwrap();
+        assert!(!empty.show_usage);
+        assert!(!empty.list_games);
+        assert!(!empty.show_scores);
+        assert!(!empty.print_path);
+        assert!(empty.game.is_none());
+        assert!(empty.seed.is_none());
+
+        let help = parse(&["atc", "--help"]).unwrap();
+        assert!(help.show_usage);
+
+        let combined = parse(&["atc", "-u?lstp"]).unwrap();
+        assert!(combined.show_usage);
+        assert!(combined.list_games);
+        assert!(combined.show_scores);
+        assert!(combined.print_path);
+
+        let sep = parse(&["atc", "-g", "easy", "-r", "42"]).unwrap();
+        assert_eq!(sep.game.as_deref(), Some("easy"));
+        assert_eq!(sep.seed, Some(42));
+
+        let inline = parse(&["atc", "-fcustom.atc", "-r99"]).unwrap();
+        assert_eq!(inline.game.as_deref(), Some("custom.atc"));
+        assert_eq!(inline.seed, Some(99));
+    }
+
+    #[test]
+    fn parse_args_rejects_invalid_and_incomplete_arguments() {
+        assert!(parse(&["atc", "positional"]).is_err());
+        assert!(parse(&["atc", "-"]).is_err());
+        assert!(parse(&["atc", "-z"]).is_err());
+        assert!(parse(&["atc", "-g"]).is_err());
+        assert!(parse(&["atc", "-f"]).is_err());
+        assert!(parse(&["atc", "-r"]).is_err());
+        assert!(parse(&["atc", "-r", "notanumber"]).is_err());
+    }
+}

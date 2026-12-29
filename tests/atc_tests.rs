@@ -51,8 +51,14 @@ fn map_parser_rejects_invalid_definitions_and_geometry() {
 
 #[test]
 fn direction_arithmetic_and_towards_all_8_sectors() {
-    assert_eq!(Direction::NORTH.step_toward(Direction::SOUTH), Direction::EAST);
-    assert_eq!(Direction::NORTH.step_toward(Direction::WEST), Direction::WEST);
+    assert_eq!(
+        Direction::NORTH.step_toward(Direction::SOUTH),
+        Direction::EAST
+    );
+    assert_eq!(
+        Direction::NORTH.step_toward(Direction::WEST),
+        Direction::WEST
+    );
     assert_eq!(
         Direction::NORTH.step_toward(Direction::SOUTH_WEST),
         Direction::WEST
@@ -63,14 +69,38 @@ fn direction_arithmetic_and_towards_all_8_sectors() {
     );
 
     let origin = Coord::new(10, 10);
-    assert_eq!(Direction::towards(origin, Coord::new(10, 5)), Some(Direction::NORTH));
-    assert_eq!(Direction::towards(origin, Coord::new(15, 5)), Some(Direction::NORTH_EAST));
-    assert_eq!(Direction::towards(origin, Coord::new(15, 10)), Some(Direction::EAST));
-    assert_eq!(Direction::towards(origin, Coord::new(15, 15)), Some(Direction::SOUTH_EAST));
-    assert_eq!(Direction::towards(origin, Coord::new(10, 15)), Some(Direction::SOUTH));
-    assert_eq!(Direction::towards(origin, Coord::new(5, 15)), Some(Direction::SOUTH_WEST));
-    assert_eq!(Direction::towards(origin, Coord::new(5, 10)), Some(Direction::WEST));
-    assert_eq!(Direction::towards(origin, Coord::new(5, 5)), Some(Direction::NORTH_WEST));
+    assert_eq!(
+        Direction::towards(origin, Coord::new(10, 5)),
+        Some(Direction::NORTH)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(15, 5)),
+        Some(Direction::NORTH_EAST)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(15, 10)),
+        Some(Direction::EAST)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(15, 15)),
+        Some(Direction::SOUTH_EAST)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(10, 15)),
+        Some(Direction::SOUTH)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(5, 15)),
+        Some(Direction::SOUTH_WEST)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(5, 10)),
+        Some(Direction::WEST)
+    );
+    assert_eq!(
+        Direction::towards(origin, Coord::new(5, 5)),
+        Some(Direction::NORTH_WEST)
+    );
     assert_eq!(Direction::towards(origin, origin), None);
 }
 
@@ -132,7 +162,10 @@ fn command_parser_matches_all_bsd_manpage_examples() {
     );
 
     // 6. xi -> Plane X: ignore
-    assert_eq!(CommandInput::parse_str("xi"), Ok(('x', PlaneCommand::Ignore)));
+    assert_eq!(
+        CommandInput::parse_str("xi"),
+        Ok(('x', PlaneCommand::Ignore))
+    );
 
     // Extra forms: @ alias, hard turns, circle left @ beacon, tt* alias
     assert_eq!(
@@ -612,4 +645,690 @@ fn radar_plain_render_and_score_persistence() {
     assert!(table.contains("Killer"));
 
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn cli_binary_non_interactive_flags_and_errors() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_atc");
+
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stderr).contains("usage:"));
+
+    let version = Command::new(bin).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert!(String::from_utf8_lossy(&version.stdout).contains("atc-rs"));
+
+    let list = Command::new(bin).arg("-l").output().unwrap();
+    assert!(list.status.success());
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(list_out.starts_with("default\n"));
+    assert!(list_out.lines().count() == 15);
+
+    let path = Command::new(bin).arg("-p").output().unwrap();
+    assert!(path.status.success());
+    assert!(String::from_utf8_lossy(&path.stdout).contains("atc-rs"));
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let xdg_tmp = std::env::temp_dir().join(format!("atc_rs_cli_xdg_{}", nanos));
+    let scores = Command::new(bin)
+        .arg("-s")
+        .env("XDG_DATA_HOME", &xdg_tmp)
+        .output()
+        .unwrap();
+    assert!(scores.status.success());
+    assert!(String::from_utf8_lossy(&scores.stdout).contains("No scores recorded yet."));
+
+    let bad_flag = Command::new(bin).arg("-z").output().unwrap();
+    assert!(!bad_flag.status.success());
+    assert!(String::from_utf8_lossy(&bad_flag.stderr).contains("Unknown option"));
+
+    let bad_map_path = std::env::temp_dir().join(format!("atc_rs_bad_map_{}.atc", nanos));
+    std::fs::write(&bad_map_path, "update = 0;").unwrap();
+    let bad_map = Command::new(bin)
+        .arg("-g")
+        .arg(&bad_map_path)
+        .output()
+        .unwrap();
+    assert!(!bad_map.status.success());
+    assert!(String::from_utf8_lossy(&bad_map.stderr).contains("Map parse error"));
+    let _ = std::fs::remove_file(&bad_map_path);
+}
+
+#[test]
+fn types_rng_and_score_helpers_cover_all_variants() {
+    use atc_rs::score::{current_username, data_dir, default_score_path, format_real_time};
+
+    // Direction helpers across all 8 compass points.
+    for idx in 0..8u8 {
+        let dir = Direction::from_index(idx + 8);
+        assert_eq!(dir.index(), idx);
+        let key = dir.to_key();
+        assert_eq!(Direction::from_key(key), Some(dir));
+        let (dx, dy) = dir.delta();
+        assert!(dx != 0 || dy != 0);
+        let ch = dir.airport_char();
+        assert!("^>v</\\".contains(ch));
+        assert_eq!(format!("{}", dir), format!("{:03}", idx as u16 * 45));
+    }
+    assert_eq!(Direction::from_key('!'), None);
+    assert_eq!(
+        Direction::NORTH.step_toward(Direction::NORTH),
+        Direction::NORTH
+    );
+    assert_eq!(
+        Direction::NORTH.step_toward(Direction::NORTH_WEST),
+        Direction::NORTH_WEST
+    );
+    assert_eq!(format!("{}", Destination::Exit(3)), "E3");
+    assert_eq!(format!("{}", Destination::Airport(2)), "A2");
+
+    // Rng edge cases.
+    let mut rng = Rng::from_entropy();
+    assert_eq!(rng.gen_range(0), 0);
+    assert_eq!(rng.gen_range(1), 0);
+    let _ = rng.gen_bool();
+    let _ = rng.gen_range(10);
+
+    // Score helpers & edge cases.
+    assert!(!current_username().is_empty());
+    assert!(default_score_path().starts_with(data_dir()));
+    assert_eq!(format_real_time(65), "1:05");
+    assert_eq!(format_score_table(&[]), "No scores recorded yet.\n");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let missing = std::env::temp_dir().join(format!("atc_rs_missing_{}.tsv", nanos));
+    assert!(load_scores(&missing).is_empty());
+
+    let corrupt = std::env::temp_dir().join(format!("atc_rs_corrupt_{}.tsv", nanos));
+    std::fs::write(
+        &corrupt,
+        "bad_line\na\tb\tnotnum\t1\t1\nalice\tdefault\t3\t50\t90\nbob\tdefault\t3\t50\t60\n",
+    )
+    .unwrap();
+    let loaded = load_scores(&corrupt);
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].user, "bob"); // tie-break on real_secs
+    assert_eq!(loaded[1].user, "alice");
+    let _ = std::fs::remove_file(&corrupt);
+}
+
+#[test]
+fn map_resolution_and_parser_error_branches() {
+    use atc_rs::map::resolve_map;
+
+    // resolve_map: None, empty, built-in, unknown fallback, and custom file.
+    let (def_map, official) = resolve_map(None).unwrap();
+    assert_eq!(def_map.name, "default");
+    assert!(official);
+    assert!(def_map.beacon_at(Coord::new(12, 7)).is_some());
+
+    let (empty_map, official) = resolve_map(Some("")).unwrap();
+    assert_eq!(empty_map.name, "default");
+    assert!(official);
+
+    let (easy_map, official) = resolve_map(Some("easy")).unwrap();
+    assert_eq!(easy_map.name, "easy");
+    assert!(official);
+
+    let (fallback_map, official) = resolve_map(Some("nonexistent_game_xyz")).unwrap();
+    assert_eq!(fallback_map.name, "default");
+    assert!(official);
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let custom_path = std::env::temp_dir().join(format!("custom_{}.atc", nanos));
+    std::fs::write(
+        &custom_path,
+        "update = 5; newplane = 5; width = 8; height = 8; exit: (0 4 d) (7 4 a);",
+    )
+    .unwrap();
+    let (custom_map, official) = resolve_map(custom_path.to_str()).unwrap();
+    assert!(!official);
+    assert_eq!(custom_map.width, 8);
+    let _ = std::fs::remove_file(&custom_path);
+
+    // Tokenizer, parser, and validator error coverage.
+    let invalid_cases = [
+        "update = 5; $",
+        "update = 999999999999999999999999;",
+        "= 5;",
+        "update 5;",
+        "update = ;",
+        "update = foo;",
+        "update = 0; newplane = 5; width = 10; height = 10; exit: (0 5 d) (9 5 a);",
+        "update = 5; update = 6; newplane = 5; width = 10; height = 10; exit: (0 5 d) (9 5 a);",
+        "update = 5; newplane = 5; newplane = 6; width = 10; height = 10; exit: (0 5 d) (9 5 a);",
+        "update = 5; newplane = 5; width = 10; width = 11; height = 10; exit: (0 5 d) (9 5 a);",
+        "update = 5; newplane = 5; width = 10; height = 10; height = 11; exit: (0 5 d) (9 5 a);",
+        "update = 5; newplane = 5; width = 10; height = 10; exit: (0 5 d) (9 5 a); update = 5;",
+        "update = 5; newplane = 5; width = 10; height = 10; bogus: ;",
+        "newplane = 5; width = 10; height = 10; exit: (0 5 d) (9 5 a);",
+        "update = 5; width = 10; height = 10; exit: (0 5 d) (9 5 a);",
+        "update = 5; newplane = 5; height = 10; exit: (0 5 d) (9 5 a);",
+        "update = 5; newplane = 5; width = 10; exit: (0 5 d) (9 5 a);",
+        "update = 5; newplane = 5; width = 10; height = 10; exit: (0 5 k) (9 5 a);",
+        "update = 5; newplane = 5; width = 10; height = 10; exit: (0 5 ab) (9 5 a);",
+        "update = 5; newplane = 5; width = 2; height = 10; exit: (0 5 d) (1 5 a);",
+        "update = 5; newplane = 5; width = 10; height = 10; exit: (0 5 d);",
+        "update = 5; newplane = 5; width = 10; height = 10; exit: (0 5 a) (9 5 a);",
+        "update = 5; newplane = 5; width = 10; height = 10; exit: (0 5 d) (9 5 a); airport: (0 2 d);",
+        "update = 5; newplane = 5; width = 10; height = 10; exit: (0 5 d) (9 5 a); line: [(0 0) (20 0)];",
+        "update = 5; newplane = 5; width = 15; height = 15; exit: (0 1 d) (0 2 d) (0 3 d) (0 4 d) (0 5 d) (0 6 d) (0 7 d) (0 8 d) (0 9 d) (0 10 d) (0 11 d);",
+        "update = 5; newplane = 5; width = 15; height = 15; exit: (0 5 d) (14 5 a); beacon: (2 2) (3 2) (4 2) (5 2) (6 2) (7 2) (8 2) (9 2) (10 2) (11 2) (12 2);",
+        "update = 5; newplane = 5; width = 15; height = 15; exit: (0 5 d) (14 5 a); airport: (2 2 d) (3 2 d) (4 2 d) (5 2 d) (6 2 d) (7 2 d) (8 2 d) (9 2 d) (10 2 d) (11 2 d) (12 2 d);",
+    ];
+
+    for (idx, src) in invalid_cases.iter().enumerate() {
+        let err = parse_map("bad", src).expect_err(&format!("case {} should fail", idx));
+        assert!(format!("{}", err).contains("Map parse error:"));
+    }
+}
+
+#[test]
+fn command_input_covers_all_states_help_hints_and_rejections() {
+    // Exercise Default, clear, set_error, empty backspace.
+    let mut ci = CommandInput::default();
+    ci.backspace();
+    assert!(ci.is_empty());
+    ci.set_error("err");
+    assert_eq!(ci.error_message.as_deref(), Some("err"));
+    ci.clear();
+    assert!(ci.error_message.is_none());
+
+    // Valid commands covering all remaining branches.
+    assert_eq!(CommandInput::parse_str("am"), Ok(('a', PlaneCommand::Mark)));
+    assert_eq!(
+        CommandInput::parse_str("au"),
+        Ok(('a', PlaneCommand::Unmark))
+    );
+    assert_eq!(
+        CommandInput::parse_str("aa5"),
+        Ok(('a', PlaneCommand::SetAltitude(5)))
+    );
+    assert_eq!(
+        CommandInput::parse_str("aac3"),
+        Ok(('a', PlaneCommand::Climb(3)))
+    );
+    assert_eq!(
+        CommandInput::parse_str("aad2"),
+        Ok(('a', PlaneCommand::Descend(2)))
+    );
+    assert_eq!(
+        CommandInput::parse_str("aa-4"),
+        Ok(('a', PlaneCommand::Descend(4)))
+    );
+    assert_eq!(
+        CommandInput::parse_str("ac@b1"),
+        Ok((
+            'a',
+            PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at_beacon: Some(1),
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("acr"),
+        Ok((
+            'a',
+            PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at_beacon: None,
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("atr"),
+        Ok((
+            'a',
+            PlaneCommand::TurnRelative {
+                clockwise: true,
+                steps: 1,
+                at_beacon: None,
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("at+d"),
+        Ok((
+            'a',
+            PlaneCommand::TurnRelative {
+                clockwise: true,
+                steps: 2,
+                at_beacon: None,
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("atta0"),
+        Ok((
+            'a',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Airport(0),
+                at_beacon: None,
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("atw@*2"),
+        Ok((
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::NORTH,
+                at_beacon: Some(2),
+            }
+        ))
+    );
+
+    // Incomplete / invalid parse_str cases.
+    assert!(CommandInput::parse_str("").is_err());
+    assert!(CommandInput::parse_str("1").is_err());
+    assert!(CommandInput::parse_str("a").is_err());
+    assert!(CommandInput::parse_str("az").is_err());
+    assert!(CommandInput::parse_str("aax").is_err());
+    assert!(CommandInput::parse_str("aacx").is_err());
+    assert!(CommandInput::parse_str("acx").is_err());
+    assert!(CommandInput::parse_str("at1").is_err());
+    assert!(CommandInput::parse_str("atl1").is_err());
+    assert!(CommandInput::parse_str("attz").is_err());
+    assert!(CommandInput::parse_str("attax").is_err());
+    assert!(CommandInput::parse_str("atwx").is_err());
+    assert!(CommandInput::parse_str("atwax").is_err());
+    assert!(CommandInput::parse_str("atwabx").is_err());
+    assert!(CommandInput::parse_str("amx").is_err());
+
+    // Step through every ParserState and verify available_help() via `?`.
+    let prefixes = [
+        "", "a", "aa", "aac", "ac", "at", "atl", "att", "atta", "atw", "atwa", "atwab", "am",
+    ];
+    for prefix in prefixes {
+        let mut c = CommandInput::new();
+        for ch in prefix.chars() {
+            assert!(c.push_char(ch), "failed pushing '{}' in '{}'", ch, prefix);
+        }
+        assert!(c.push_char('?'));
+        assert!(c.help_hint.is_some());
+    }
+}
+
+#[test]
+fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
+    use atc_rs::engine::CommandError;
+    use atc_rs::types::DelayedCommand;
+
+    let map = load_builtin_map("default").unwrap().unwrap();
+    let mut state = GameState::new_empty(map.clone(), Rng::from_seed(9));
+
+    // CommandError Display and invalid plane lookup.
+    assert_eq!(format!("{}", CommandError::new("boom")), "boom");
+    assert!(state.find_plane('1').is_none());
+    assert!(state.apply_command('z', PlaneCommand::Mark).is_err());
+
+    // Ground plane Climb & validation errors.
+    let mut grounded = make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(20, 15),
+        Direction::NORTH,
+        0,
+        Destination::Exit(0),
+        true,
+    );
+    grounded.origin = Destination::Airport(0);
+    state.ground.push(grounded);
+    assert!(state
+        .apply_command('a', PlaneCommand::SetAltitude(10))
+        .is_err());
+    assert!(state.apply_command('a', PlaneCommand::Climb(10)).is_err());
+    state.apply_command('a', PlaneCommand::Climb(4)).unwrap();
+    assert_eq!(state.find_plane('a').unwrap().target_altitude, 4);
+
+    // Airborne plane commands: Climb/Descend bounds, Mark/Ignore/Unmark, TurnRelative, TurnTowards, info_line.
+    state.airborne.push(make_plane(
+        1,
+        PlaneKind::Jet,
+        Coord::new(15, 10),
+        Direction::NORTH,
+        5,
+        Destination::Exit(0),
+        false,
+    ));
+    assert!(state
+        .apply_command('b', PlaneCommand::SetAltitude(10))
+        .is_err());
+    assert!(state.apply_command('b', PlaneCommand::Climb(5)).is_err());
+    assert!(state.apply_command('b', PlaneCommand::Descend(6)).is_err());
+    state.apply_command('b', PlaneCommand::Climb(2)).unwrap();
+    assert_eq!(state.find_plane('b').unwrap().target_altitude, 7);
+    state.apply_command('b', PlaneCommand::Descend(2)).unwrap();
+    assert_eq!(state.find_plane('b').unwrap().target_altitude, 3);
+    state.apply_command('b', PlaneCommand::Ignore).unwrap();
+    assert_eq!(
+        state.find_plane('b').unwrap().info_command_string(),
+        "---------"
+    );
+    state.apply_command('b', PlaneCommand::Mark).unwrap();
+    assert_eq!(state.find_plane('b').unwrap().info_line(), "b5 E0:");
+
+    // TurnRelative CW & CCW, immediate and delayed.
+    state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnRelative {
+                clockwise: true,
+                steps: 2,
+                at_beacon: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(state.find_plane('b').unwrap().info_command_string(), "90");
+    state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnRelative {
+                clockwise: false,
+                steps: 1,
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        state.find_plane('b').unwrap().info_command_string(),
+        "45 @ b0"
+    );
+
+    // Invalid beacon delay index.
+    assert!(state
+        .apply_command(
+            'b',
+            PlaneCommand::Circle {
+                dir: CircleDir::Left,
+                at_beacon: Some(9),
+            }
+        )
+        .is_err());
+
+    // TurnTowards Airport, Beacon, Exit + error cases (missing index, already at location).
+    state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Airport(0),
+                at_beacon: None,
+            },
+        )
+        .unwrap();
+    state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Beacon(0),
+                at_beacon: None,
+            },
+        )
+        .unwrap();
+    state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Exit(0),
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap();
+    assert!(state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Airport(9),
+                at_beacon: None,
+            }
+        )
+        .is_err());
+    assert!(state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Beacon(9),
+                at_beacon: None,
+            }
+        )
+        .is_err());
+    assert!(state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Exit(9),
+                at_beacon: None,
+            }
+        )
+        .is_err());
+    assert!(state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Beacon(0),
+                at_beacon: Some(0),
+            }
+        )
+        .is_err());
+
+    // Plane::info_command_string for Circle L/R immediate & delayed + Maintain delayed.
+    {
+        let p = state.airborne.first_mut().unwrap();
+        p.delayed = None;
+        p.heading_cmd = HeadingCommand::Circle(CircleDir::Left);
+        assert_eq!(p.info_command_string(), "Circle L");
+        p.heading_cmd = HeadingCommand::Circle(CircleDir::Right);
+        assert_eq!(p.info_command_string(), "Circle");
+        p.delayed = Some(DelayedCommand {
+            beacon: 1,
+            action: HeadingCommand::Circle(CircleDir::Left),
+        });
+        assert_eq!(p.info_command_string(), "Circle L @ b1");
+        p.delayed = Some(DelayedCommand {
+            beacon: 1,
+            action: HeadingCommand::Circle(CircleDir::Right),
+        });
+        assert_eq!(p.info_command_string(), "Circle @ b1");
+        p.delayed = Some(DelayedCommand {
+            beacon: 1,
+            action: HeadingCommand::Maintain,
+        });
+        assert_eq!(p.info_command_string(), " @ b1");
+    }
+
+    // CircleDir::Left 4-move orbit.
+    let mut left_state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    let start = Coord::new(15, 10);
+    left_state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        start,
+        Direction::NORTH,
+        5,
+        Destination::Exit(0),
+        false,
+    ));
+    left_state
+        .apply_command(
+            'a',
+            PlaneCommand::Circle {
+                dir: CircleDir::Left,
+                at_beacon: None,
+            },
+        )
+        .unwrap();
+    for _ in 0..4 {
+        left_state.step();
+    }
+    assert_eq!(left_state.find_plane('a').unwrap().pos, start);
+    assert_eq!(left_state.find_plane('a').unwrap().dir, Direction::NORTH);
+
+    // GameOverReason scenarios + Display formatting.
+    // 1. CrashGround
+    let mut s = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    s.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(10, 10),
+        Direction::EAST,
+        1,
+        Destination::Exit(0),
+        false,
+    ));
+    s.apply_command('a', PlaneCommand::SetAltitude(0)).unwrap();
+    s.step();
+    assert_eq!(
+        s.game_over,
+        Some(GameOverReason::CrashGround { plane: 'a' })
+    );
+    let clock_at_over = s.clock;
+    s.step(); // No-op after game over
+    assert_eq!(s.clock, clock_at_over);
+
+    // 2. WrongAirport (Airport 0 is at (20,15) facing North)
+    let mut s = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    s.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(20, 16),
+        Direction::NORTH,
+        1,
+        Destination::Exit(0),
+        false,
+    ));
+    s.apply_command('a', PlaneCommand::SetAltitude(0)).unwrap();
+    s.step();
+    assert_eq!(
+        s.game_over,
+        Some(GameOverReason::WrongAirport {
+            plane: 'a',
+            airport: 0
+        })
+    );
+
+    // 3. CrashAirportDir (approach Airport 0 from North heading South)
+    let mut s = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    s.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(20, 14),
+        Direction::SOUTH,
+        1,
+        Destination::Airport(0),
+        false,
+    ));
+    s.apply_command('a', PlaneCommand::SetAltitude(0)).unwrap();
+    s.step();
+    assert_eq!(
+        s.game_over,
+        Some(GameOverReason::CrashAirportDir {
+            plane: 'a',
+            airport: 0
+        })
+    );
+
+    // 4. WrongExit (Exit 2 is (29,7))
+    let mut s = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    s.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(28, 7),
+        Direction::EAST,
+        9,
+        Destination::Exit(0),
+        false,
+    ));
+    s.step();
+    assert_eq!(
+        s.game_over,
+        Some(GameOverReason::WrongExit {
+            plane: 'a',
+            exit: 2
+        })
+    );
+
+    // 5. LeftArena (border cell without an exit)
+    let mut s = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    s.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(28, 3),
+        Direction::EAST,
+        9,
+        Destination::Exit(2),
+        false,
+    ));
+    s.step();
+    assert_eq!(s.game_over, Some(GameOverReason::LeftArena { plane: 'a' }));
+
+    // Verify Display on all 8 GameOverReason variants.
+    let reasons = [
+        GameOverReason::OutOfFuel { plane: 'a' },
+        GameOverReason::CrashGround { plane: 'a' },
+        GameOverReason::CrashAirportDir {
+            plane: 'a',
+            airport: 0,
+        },
+        GameOverReason::WrongAirport {
+            plane: 'a',
+            airport: 0,
+        },
+        GameOverReason::WrongExit {
+            plane: 'a',
+            exit: 1,
+        },
+        GameOverReason::WrongExitAltitude {
+            plane: 'a',
+            exit: 1,
+            altitude: 5,
+        },
+        GameOverReason::LeftArena { plane: 'a' },
+        GameOverReason::Collision {
+            plane1: 'a',
+            plane2: 'b',
+        },
+    ];
+    for r in &reasons {
+        assert!(!format!("{}", r).is_empty());
+    }
+
+    // Spawning: scheduled spawns, busy portals retry, and max-plane saturation.
+    let tiny_map = parse_map(
+        "tiny",
+        "update = 5; newplane = 1; width = 10; height = 10; exit: (0 5 d); airport: (5 5 w);",
+    )
+    .unwrap();
+    let mut spawn_state = GameState::new(tiny_map.clone(), Rng::from_seed(3));
+    assert!(spawn_state.try_spawn_plane()); // fills the other portal
+    assert!(!spawn_state.try_spawn_plane()); // both portals busy -> reclaims id & returns false
+    spawn_state.next_plane_tick = spawn_state.clock + 1;
+    spawn_state.step(); // retries spawn on tick
+
+    // 26 planes -> allocate_plane_id returns None.
+    let mut full = GameState::new_empty(map, Rng::from_seed(1));
+    for id in 0..26u8 {
+        full.ground.push(make_plane(
+            id,
+            PlaneKind::Jet,
+            Coord::new(20, 15),
+            Direction::NORTH,
+            0,
+            Destination::Exit(0),
+            true,
+        ));
+    }
+    assert!(!full.try_spawn_plane());
 }
