@@ -28,6 +28,7 @@ pub const fn beacon_milestone(earned_count: u32) -> u32 {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeaconPlacementError {
+    Disabled,
     LimitReached,
     NoCredits { needed_safe_planes: u32 },
     OnBorder,
@@ -38,6 +39,7 @@ pub enum BeaconPlacementError {
 impl fmt::Display for BeaconPlacementError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Disabled => write!(f, "Earned live beacons are disabled in classic mode"),
             Self::LimitReached => {
                 write!(f, "Beacon limit reached ({}/{})", MAX_OBJECTS, MAX_OBJECTS)
             }
@@ -265,6 +267,7 @@ pub struct GameState {
     pub rng: Rng,
     pub clock: u32,
     pub safe_planes: u32,
+    pub classic_mode: bool,
     pub beacon_credits: usize,
     pub beacons_earned: u32,
     pub beacons_added: usize,
@@ -282,6 +285,7 @@ impl GameState {
             rng,
             clock: 0,
             safe_planes: 0,
+            classic_mode: false,
             beacon_credits: 0,
             beacons_earned: 0,
             beacons_added: 0,
@@ -304,6 +308,7 @@ impl GameState {
             rng,
             clock: 0,
             safe_planes: 0,
+            classic_mode: false,
             beacon_credits: 0,
             beacons_earned: 0,
             beacons_added: 0,
@@ -315,16 +320,26 @@ impl GameState {
         }
     }
 
+    /// Enable or disable classic BSD rules (disables earned live beacons).
+    pub fn with_classic_mode(mut self, classic: bool) -> Self {
+        self.classic_mode = classic;
+        self
+    }
+
     pub fn is_over(&self) -> bool {
         self.game_over.is_some()
     }
 
     /// Remaining open beacon slots after accounting for both placed beacons and held credits.
     pub fn remaining_earnable_beacons(&self) -> usize {
-        MAX_OBJECTS.saturating_sub(self.map.beacons.len() + self.beacon_credits)
+        if self.classic_mode {
+            0
+        } else {
+            MAX_OBJECTS.saturating_sub(self.map.beacons.len() + self.beacon_credits)
+        }
     }
 
-    /// Safe-plane milestone for earning the next beacon credit, or `None` if already at max capacity.
+    /// Safe-plane milestone for earning the next beacon credit, or `None` if disabled or at max capacity.
     pub fn next_beacon_milestone(&self) -> Option<u32> {
         if self.remaining_earnable_beacons() == 0 {
             None
@@ -335,6 +350,9 @@ impl GameState {
 
     /// Check whether the player can currently enter beacon-placement mode.
     pub fn can_enter_beacon_mode(&self) -> Result<(), BeaconPlacementError> {
+        if self.classic_mode {
+            return Err(BeaconPlacementError::Disabled);
+        }
         if self.map.beacons.len() >= MAX_OBJECTS {
             return Err(BeaconPlacementError::LimitReached);
         }
