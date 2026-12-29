@@ -2,6 +2,8 @@
 
 A faithful Rust port of the classic BSD Games **Air Traffic Controller (`atc`)** terminal game, originally written by Ed James (UC Berkeley, 1986).
 
+![Gameplay demo of atc-rs](assets/demo.gif)
+
 ## Features
 
 - **All 15 classic BSD Games airspaces** bundled (`default`, `easy`, `crossover`, `Killer`, `game_2`, `Atlantis`, `OHare`, `Tic-Tac-Toe`, `airports`, `box`, `crosshatch`, `game_3`, `game_4`, `novice`, `two-corners`) plus support for loading custom `.atc` map files.
