@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -36,12 +37,15 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
+        id: fmt
         run: cargo fmt --all -- --check
 
       - name: Run clippy
+        id: clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run tests with coverage (>= 80% lines)
+        id: coverage
         env:
           CARGO_TERM_COLOR: never
         run: |
@@ -49,11 +53,99 @@ jobs:
           cargo llvm-cov --locked --fail-under-lines 80 2>&1 | tee coverage.txt
           status=${PIPESTATUS[0]}
           set -e
+          sed -n '/^Filename/,/^TOTAL/p' coverage.txt > "$RUNNER_TEMP/coverage-report.txt"
           {
             echo "## Code Coverage (minimum: 80% lines)"
             echo '```text'
-            sed -n '/^Filename/,$p' coverage.txt
+            cat "$RUNNER_TEMP/coverage-report.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           rm -f coverage.txt
           exit "$status"
+
+      - name: Comment results on PR
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          FMT_OUTCOME: ${{ steps.fmt.outcome }}
+          CLIPPY_OUTCOME: ${{ steps.clippy.outcome }}
+          COVERAGE_OUTCOME: ${{ steps.coverage.outcome }}
+          REPORT_PATH: ${{ runner.temp }}/coverage-report.txt
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- atc-rs-ci-report -->';
+
+            const badge = (outcome) => {
+              if (outcome === 'success') return '✅ Passed';
+              if (outcome === 'failure') return '❌ Failed';
+              if (outcome === 'skipped') return '⏭️ Skipped';
+              return `⚠️ ${outcome || 'Unknown'}`;
+            };
+
+            const fmt = process.env.FMT_OUTCOME;
+            const clippy = process.env.CLIPPY_OUTCOME;
+            const cov = process.env.COVERAGE_OUTCOME;
+            const allPassed = fmt === 'success' && clippy === 'success' && cov === 'success';
+
+            let report = '';
+            let totalLineCov = null;
+            if (fs.existsSync(process.env.REPORT_PATH)) {
+              report = fs.readFileSync(process.env.REPORT_PATH, 'utf8').trim();
+              const totalLine = report.split('\n').find((l) => l.startsWith('TOTAL'));
+              if (totalLine) {
+                const cols = totalLine.trim().split(/\s+/);
+                if (cols.length >= 10) {
+                  totalLineCov = cols[9];
+                }
+              }
+            }
+
+            const shortSha = (process.env.HEAD_SHA || '').slice(0, 7);
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const covLabel = totalLineCov
+              ? `${badge(cov)} (**${totalLineCov}** lines, min 80%)`
+              : `${badge(cov)} (min 80% lines)`;
+
+            let body = `${marker}\n`;
+            body += `### ${allPassed ? '✅' : '❌'} CI Results (\`${shortSha}\`)\n\n`;
+            body += `| Check | Status |\n`;
+            body += `| --- | --- |\n`;
+            body += `| Formatting (\`cargo fmt\`) | ${badge(fmt)} |\n`;
+            body += `| Clippy (\`cargo clippy\`) | ${badge(clippy)} |\n`;
+            body += `| Tests & Coverage (\`cargo llvm-cov\`) | ${covLabel} |\n\n`;
+
+            if (report) {
+              body += `<details>\n<summary>Code Coverage Report</summary>\n\n\`\`\`text\n${report}\n\`\`\`\n</details>\n\n`;
+            }
+
+            body += `[View workflow run](${runUrl})`;
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+            });
+            const existing = comments.find(
+              (c) => c.user && c.user.type === 'Bot' && c.body && c.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
