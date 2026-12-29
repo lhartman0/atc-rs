@@ -453,9 +453,9 @@ impl GameState {
         if plane_snapshot.on_ground {
             match cmd {
                 PlaneCommand::SetAltitude(alt) => {
-                    if alt <= 0 || alt > MAX_ALTITUDE {
+                    if !(0..=MAX_ALTITUDE).contains(&alt) {
                         return Err(CommandError::new(
-                            "Waiting planes must be given a takeoff altitude of 1-9",
+                            "Altitude must be between 0 and 9",
                         ));
                     }
                     let p = self.find_plane_mut(plane_letter).unwrap();
@@ -463,7 +463,7 @@ impl GameState {
                     return Ok(());
                 }
                 PlaneCommand::Climb(delta) => {
-                    if delta <= 0 || delta > MAX_ALTITUDE {
+                    if !(0..=MAX_ALTITUDE).contains(&delta) {
                         return Err(CommandError::new("Invalid takeoff climb altitude"));
                     }
                     let p = self.find_plane_mut(plane_letter).unwrap();
@@ -472,7 +472,7 @@ impl GameState {
                 }
                 _ => {
                     return Err(CommandError::new(
-                        "Plane is waiting at airport; can only be told to take off (a1-a9)",
+                        "Plane is waiting at airport; can only be told to take off (a0-a9)",
                     ));
                 }
             }
@@ -590,15 +590,14 @@ impl GameState {
 
         self.clock = self.clock.saturating_add(1);
 
-        // 1. Launch waiting planes that have been cleared for takeoff.
+        // 1. Launch waiting planes that have been cleared for takeoff before moving airborne planes.
         let mut remaining_ground = Vec::with_capacity(self.ground.len());
-        let mut newly_launched = Vec::new();
         for mut plane in self.ground.drain(..) {
             if plane.target_altitude > 0 {
                 plane.on_ground = false;
-                plane.altitude = 1;
+                // Parity matches current clock so both jets and props climb and clear the runway immediately.
                 plane.move_parity = self.clock % 2;
-                newly_launched.push(plane);
+                self.airborne.push(plane);
             } else {
                 remaining_ground.push(plane);
             }
@@ -606,7 +605,7 @@ impl GameState {
         self.ground = remaining_ground;
 
         // 2. Move airborne planes.
-        let mut next_airborne = Vec::with_capacity(self.airborne.len() + newly_launched.len());
+        let mut next_airborne = Vec::with_capacity(self.airborne.len());
         let mut airborne_iter = std::mem::take(&mut self.airborne).into_iter();
         let mut abort_reason: Option<GameOverReason> = None;
 
@@ -743,7 +742,6 @@ impl GameState {
         }
 
         next_airborne.extend(airborne_iter);
-        next_airborne.extend(newly_launched);
         self.airborne = next_airborne;
 
         if let Some(reason) = abort_reason {

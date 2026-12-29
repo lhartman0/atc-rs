@@ -330,7 +330,18 @@ fn airport_takeoff_and_landing_rules() {
         )
         .is_err());
 
-    // Instruct takeoff to 3000 feet.
+    // Instruct takeoff to 3000 feet, then cancel with a0 before next tick.
+    state
+        .apply_command('a', PlaneCommand::SetAltitude(3))
+        .unwrap();
+    state
+        .apply_command('a', PlaneCommand::SetAltitude(0))
+        .unwrap();
+    state.step();
+    assert_eq!(state.ground.len(), 1);
+    assert!(state.airborne.is_empty());
+
+    // Now clear for takeoff to 3000 feet: climbs to 1000 ft and leaves runway on tick 1.
     state
         .apply_command('a', PlaneCommand::SetAltitude(3))
         .unwrap();
@@ -339,6 +350,45 @@ fn airport_takeoff_and_landing_rules() {
     let launched = state.find_plane('a').unwrap();
     assert!(!launched.on_ground);
     assert_eq!(launched.altitude, 1);
+    assert_eq!(launched.pos, Coord::new(20, 14));
+
+    state.step();
+    let climbing = state.find_plane('a').unwrap();
+    assert_eq!(climbing.altitude, 2);
+    assert_eq!(climbing.pos, Coord::new(20, 13));
+
+    // Prop plane takeoff: immediately leaves runway at alt 1, holds 1 tick, then climbs to alt 2.
+    state.airborne.clear();
+    let mut prop_waiting = make_plane(
+        1,
+        PlaneKind::Prop,
+        Coord::new(20, 15),
+        Direction::NORTH,
+        0,
+        Destination::Exit(0),
+        true,
+    );
+    prop_waiting.origin = Destination::Airport(0);
+    state.ground.push(prop_waiting);
+    state
+        .apply_command('b', PlaneCommand::SetAltitude(4))
+        .unwrap();
+
+    state.step(); // takeoff tick: moves immediately off runway to (20, 14) alt 1
+    let p1 = state.find_plane('b').unwrap();
+    assert!(!p1.on_ground);
+    assert_eq!(p1.pos, Coord::new(20, 14));
+    assert_eq!(p1.altitude, 1);
+
+    state.step(); // prop off-tick: holds at (20, 14) alt 1
+    let p2 = state.find_plane('b').unwrap();
+    assert_eq!(p2.pos, Coord::new(20, 14));
+    assert_eq!(p2.altitude, 1);
+
+    state.step(); // next move tick: advances to (20, 13) alt 2
+    let p3 = state.find_plane('b').unwrap();
+    assert_eq!(p3.pos, Coord::new(20, 13));
+    assert_eq!(p3.altitude, 2);
 
     // Now test safe landing at Airport 0 ((20, 15), North).
     state.airborne.clear();
