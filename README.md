@@ -11,8 +11,8 @@ A faithful Rust port of the classic BSD Games **Air Traffic Controller (`atc`)**
 - **Classic interactive single-key command completion**:
   - Supports all immediate (`a`, `ac`/`a+`, `ad`/`a-`, `m`, `i`, `u`) and delayable (`c`, `cl`, `cr`, `t<dir>`, `tl`/`t-`, `tr`/`t+`, `tL`, `tR`, `tt[abe*]`) commands plus beacon delays (`abN` / `@bN`).
   - Live `?` context-sensitive help, token-level `Backspace`, empty `Enter` fast-forward, and `Ctrl-L` redraw.
-- **Earned live beacons**: Earn beacon credits on an exponential curve (`3, 9, 21, 45, ...` safe planes), then press `*` or `Tab` to place new beacons live on the radar with arrow/`hjkl` keys or mouse click (up to 10 total beacons `*0`–`*9`). High scores from runs with placed beacons are tagged (e.g., `default+2b`).
-- **Classic CLI options** (`-u`/`-?`, `-l`, `-s`/`-t`, `-p`, `-g`/`-f <game>`, `-r <seed>`) and high-score tracking.
+- **Earned live beacons**: Earn beacon credits on an exponential curve (`3, 9, 21, 45, ...` safe planes), then press `*` or `Tab` to place new beacons live on the radar with arrow/`hjkl` keys or mouse click (up to 10 total beacons `*0`–`*9`). High scores from runs with placed beacons are tagged (e.g., `default+2b`). Pass `-c` (`--classic`) to disable earned live beacons and play with original BSD rules.
+- **Classic CLI options** (`-u`/`-?`, `-l`, `-s`/`-t`, `-p`, `-c`/`--classic`, `-g`/`-f <game>`, `-r <seed>`) and high-score tracking.
 
 ## Quick Start
 
@@ -22,6 +22,9 @@ cargo run -- -l
 
 # Play the default airspace
 cargo run
+
+# Play with original BSD rules (earned live beacons disabled)
+cargo run -- -c
 
 # Play a specific game with a deterministic seed
 cargo run -- -g easy -r 42

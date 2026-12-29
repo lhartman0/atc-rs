@@ -271,13 +271,20 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
     let _guard = TerminalGuard::enter()?;
     let mut stdout = io::stdout();
 
-    let mut input = CommandInput::new();
+    let mut input = CommandInput::new().with_classic_mode(state.classic_mode);
     let mut cursor = BeaconCursor::new(&state.map);
     let mut confirm_quit = false;
-    let mut last_status = format!(
-        "Arena: {} (update every {}s)",
-        state.map.name, state.map.update_secs
-    );
+    let mut last_status = if state.classic_mode {
+        format!(
+            "Arena: {} [classic] (update every {}s)",
+            state.map.name, state.map.update_secs
+        )
+    } else {
+        format!(
+            "Arena: {} (update every {}s)",
+            state.map.name, state.map.update_secs
+        )
+    };
     let session_start = Instant::now();
     let mut last_tick = Instant::now();
     let tick_interval = Duration::from_secs(state.map.update_secs.max(1));
@@ -570,8 +577,11 @@ fn handle_key<W: Write>(
         return Ok(false);
     }
 
-    // Enter beacon-placement mode when command prompt is empty.
-    if input.is_empty() && matches!(key.code, KeyCode::Tab | KeyCode::Char('*')) {
+    // Enter beacon-placement mode when command prompt is empty (unless classic mode).
+    if !state.classic_mode
+        && input.is_empty()
+        && matches!(key.code, KeyCode::Tab | KeyCode::Char('*'))
+    {
         match state.can_enter_beacon_mode() {
             Ok(()) => {
                 input.clear();
@@ -795,38 +805,49 @@ fn draw_screen_with_size<W: Write>(
         ResetColor
     )?;
 
-    let beacon_hud = if state.beacon_credits > 0 {
-        match state.next_beacon_milestone() {
-            Some(next) => format!("Bcn: {} (next @{})", state.beacon_credits, next),
-            None => format!("Bcn: {} (* to add)", state.beacon_credits),
-        }
-    } else {
-        match state.next_beacon_milestone() {
-            Some(next) => format!("Bcn: 0 (next @{})", next),
-            None => format!("Bcn: max ({}/{})", map.beacons.len(), MAX_OBJECTS),
-        }
-    };
-    queue!(out, MoveTo(info_col, 1))?;
-    if state.beacon_credits > 0 {
+    let mut row_cursor: u16;
+    if state.classic_mode {
         queue!(
             out,
-            SetForegroundColor(Color::Cyan),
-            SetAttribute(Attribute::Bold)
+            MoveTo(info_col, 1),
+            SetForegroundColor(Color::DarkGrey),
+            Print(truncate("pl dt  comm", info_w)),
+            ResetColor
         )?;
+        row_cursor = 2;
     } else {
-        queue!(out, SetForegroundColor(Color::DarkGrey))?;
+        let beacon_hud = if state.beacon_credits > 0 {
+            match state.next_beacon_milestone() {
+                Some(next) => format!("Bcn: {} (next @{})", state.beacon_credits, next),
+                None => format!("Bcn: {} (* to add)", state.beacon_credits),
+            }
+        } else {
+            match state.next_beacon_milestone() {
+                Some(next) => format!("Bcn: 0 (next @{})", next),
+                None => format!("Bcn: max ({}/{})", map.beacons.len(), MAX_OBJECTS),
+            }
+        };
+        queue!(out, MoveTo(info_col, 1))?;
+        if state.beacon_credits > 0 {
+            queue!(
+                out,
+                SetForegroundColor(Color::Cyan),
+                SetAttribute(Attribute::Bold)
+            )?;
+        } else {
+            queue!(out, SetForegroundColor(Color::DarkGrey))?;
+        }
+        queue!(out, Print(truncate(&beacon_hud, info_w)), ResetColor)?;
+
+        queue!(
+            out,
+            MoveTo(info_col, 2),
+            SetForegroundColor(Color::DarkGrey),
+            Print(truncate("pl dt  comm", info_w)),
+            ResetColor
+        )?;
+        row_cursor = 3;
     }
-    queue!(out, Print(truncate(&beacon_hud, info_w)), ResetColor)?;
-
-    queue!(
-        out,
-        MoveTo(info_col, 2),
-        SetForegroundColor(Color::DarkGrey),
-        Print(truncate("pl dt  comm", info_w)),
-        ResetColor
-    )?;
-
-    let mut row_cursor: u16 = 3;
     let mut airborne_sorted: Vec<&Plane> = state.airborne.iter().collect();
     airborne_sorted.sort_by_key(|p| p.id);
 
@@ -2008,5 +2029,94 @@ mod tests {
         let over_out = String::from_utf8(over_buf).unwrap();
         assert!(over_out.contains("GAME OVER:"));
         assert!(over_out.contains("Final: 0 safe"));
+    }
+
+    #[test]
+    fn classic_mode_hides_beacon_hud_and_disables_placement_controls() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(3)).with_classic_mode(true);
+        let mut input = CommandInput::new().with_classic_mode(true);
+        let mut cursor = BeaconCursor::new(&state.map);
+        let mut confirm_quit = false;
+        let mut last_status = String::from("Arena: default [classic]");
+        let mut last_tick = Instant::now();
+        let mut buf: Vec<u8> = Vec::new();
+
+        // Guiding 3 planes in classic mode earns 0 credits and triggers no beacon notification.
+        for _ in 0..3 {
+            state.airborne.push(make_plane(
+                0,
+                PlaneKind::Jet,
+                PlaneStatus::Marked,
+                Coord::new(28, 7),
+                9,
+                40,
+                Destination::Exit(0),
+                Destination::Exit(2),
+                false,
+            ));
+            step_with_notifications(&mut state, &mut last_status);
+        }
+        assert_eq!(state.safe_planes, 3);
+        assert_eq!(state.beacon_credits, 0);
+        assert_eq!(state.beacons_earned, 0);
+        assert!(!last_status.contains("Beacon credit"));
+
+        // Pressing '*' or Tab at an empty prompt does not activate cursor mode or set an error.
+        for code in [KeyCode::Char('*'), KeyCode::Tab] {
+            handle_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap();
+            assert!(!cursor.active);
+            assert!(input.error_message.is_none());
+            assert!(input.is_empty());
+        }
+
+        // HUD omits `Bcn:` line, and `?` help omits `*/Tab`.
+        let mut normal_buf = Vec::new();
+        draw_screen_with_size(
+            &mut normal_buf,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            false,
+            &last_status,
+            Duration::from_secs(5),
+            last_tick,
+        )
+        .unwrap();
+        let normal_out = String::from_utf8(normal_buf).unwrap();
+        assert!(normal_out.contains("Time:"));
+        assert!(normal_out.contains("pl dt  comm"));
+        assert!(!normal_out.contains("Bcn:"));
+
+        input.push_char('?');
+        let mut help_buf = Vec::new();
+        draw_screen_with_size(
+            &mut help_buf,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            false,
+            &last_status,
+            Duration::from_secs(5),
+            last_tick,
+        )
+        .unwrap();
+        let help_out = String::from_utf8(help_buf).unwrap();
+        assert!(help_out.contains("a-z (plane)"));
+        assert!(!help_out.contains("*/Tab"));
     }
 }
