@@ -327,13 +327,13 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
 }
 
 /// Returns `true` if the user requested to quit.
-fn handle_key(
+fn handle_key<W: Write>(
     key: KeyEvent,
     state: &mut GameState,
     input: &mut CommandInput,
     last_status: &mut String,
     last_tick: &mut Instant,
-    stdout: &mut Stdout,
+    stdout: &mut W,
 ) -> io::Result<bool> {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
@@ -394,6 +394,29 @@ fn draw_screen(
     last_tick: Instant,
 ) -> io::Result<()> {
     let (term_w, term_h) = terminal::size().unwrap_or((80, 24));
+    draw_screen_with_size(
+        out,
+        term_w,
+        term_h,
+        state,
+        input,
+        last_status,
+        tick_interval,
+        last_tick,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_screen_with_size<W: Write>(
+    out: &mut W,
+    term_w: u16,
+    term_h: u16,
+    state: &GameState,
+    input: &CommandInput,
+    last_status: &str,
+    tick_interval: Duration,
+    last_tick: Instant,
+) -> io::Result<()> {
     let map: &AirspaceMap = &state.map;
     let radar_cols = (map.width as u16) * 2;
     let radar_rows = map.height as u16;
@@ -661,4 +684,425 @@ fn draw_screen(
 
 fn truncate(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::GameOverReason;
+    use crate::map::{load_builtin_map, parse_map};
+    use crate::rng::Rng;
+    use crate::types::{Direction, HeadingCommand, PlaneKind};
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_plane(
+        id: u8,
+        kind: PlaneKind,
+        status: PlaneStatus,
+        pos: Coord,
+        altitude: i32,
+        fuel: i32,
+        origin: Destination,
+        destination: Destination,
+        on_ground: bool,
+    ) -> Plane {
+        Plane {
+            id,
+            kind,
+            status,
+            pos,
+            dir: Direction::EAST,
+            heading_cmd: HeadingCommand::Maintain,
+            delayed: None,
+            altitude,
+            target_altitude: altitude,
+            fuel,
+            origin,
+            destination,
+            on_ground,
+            move_parity: 0,
+        }
+    }
+
+    #[test]
+    fn truncate_respects_max_chars() {
+        assert_eq!(truncate("hello", 10), "hello");
+        assert_eq!(truncate("hello", 5), "hello");
+        assert_eq!(truncate("hello world", 5), "hello");
+        assert_eq!(truncate("", 3), "");
+    }
+
+    #[test]
+    fn handle_key_covers_control_navigation_and_command_submission() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(7));
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(10, 7),
+            7,
+            40,
+            Destination::Exit(0),
+            Destination::Exit(2),
+            false,
+        ));
+
+        let mut input = CommandInput::new();
+        let mut last_status = String::from("init");
+        let mut last_tick = Instant::now();
+        let mut buf: Vec<u8> = Vec::new();
+
+        // Ctrl-C and Ctrl-D request quit.
+        assert!(handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert!(handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+
+        // Ctrl-L writes terminal clear sequence without quitting.
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert!(!buf.is_empty());
+
+        // Unhandled Ctrl key is a no-op.
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+
+        // Empty Enter fast-forwards the clock.
+        assert_eq!(state.clock, 0);
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert_eq!(state.clock, 1);
+
+        // Type partial command, test Backspace, Ctrl-U, Esc, and unhandled key.
+        for ch in ['a', 'a'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap();
+        }
+        assert_eq!(input.display_text(), "a: altitude ");
+
+        // Submitting incomplete command sets error message.
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.error_message.is_some());
+
+        handle_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: ");
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.is_empty());
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.is_empty());
+
+        // Non-char key (Tab) is ignored.
+        handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+
+        // Submit valid command to plane 'a' -> updates last_status and clears input.
+        for ch in ['a', 'a', '9'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap();
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(last_status.contains("Sent:"));
+        assert!(input.is_empty());
+        assert_eq!(state.find_plane('a').unwrap().target_altitude, 9);
+
+        // Submit command for nonexistent plane 'z' -> sets error on input.
+        for ch in ['z', 'm'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap();
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("No plane 'z'"));
+    }
+
+    #[test]
+    fn draw_screen_renders_small_terminal_active_session_and_game_over() {
+        let map_src = "\
+            update = 5; newplane = 5; width = 12; height = 10;\n\
+            exit: (0 4 d) (11 4 a) (5 0 x) (5 9 w);\n\
+            beacon: (6 4);\n\
+            airport: (3 6 w);\n\
+            line: [ (1 1) (1 1) ] [ (1 4) (10 4) ] [ (6 1) (6 8) ] [ (2 2) (7 7) ] [ (2 7) (7 2) ];\n";
+        let map = parse_map("ui_test", map_src).unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+        // Add marked, unmarked, and low-fuel airborne planes (including overlapping cell).
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Unmarked,
+            Coord::new(4, 4),
+            5,
+            30,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        ));
+        state.airborne.push(make_plane(
+            1,
+            PlaneKind::Prop,
+            PlaneStatus::Marked,
+            Coord::new(4, 4),
+            7,
+            30,
+            Destination::Exit(0),
+            Destination::Airport(0),
+            false,
+        ));
+        state.airborne.push(make_plane(
+            2,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(8, 5),
+            6,
+            5, // low fuel
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        ));
+
+        // Add ground planes: one waiting at airport, one cleared for takeoff (with Exit origin variant).
+        state.ground.push(make_plane(
+            3,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(3, 6),
+            0,
+            30,
+            Destination::Airport(0),
+            Destination::Exit(1),
+            true,
+        ));
+        let mut cleared_ground = make_plane(
+            4,
+            PlaneKind::Prop,
+            PlaneStatus::Marked,
+            Coord::new(3, 6),
+            0,
+            30,
+            Destination::Exit(0),
+            Destination::Exit(2),
+            true,
+        );
+        cleared_ground.target_altitude = 5;
+        state.ground.push(cleared_ground);
+
+        let mut input = CommandInput::new();
+        let tick_interval = Duration::from_secs(5);
+        let last_tick = Instant::now();
+
+        // 1. Terminal too small warning.
+        let mut small_buf = Vec::new();
+        draw_screen_with_size(
+            &mut small_buf,
+            20,
+            8,
+            &state,
+            &input,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let small_out = String::from_utf8(small_buf).unwrap();
+        assert!(small_out.contains("Terminal too small"));
+
+        // 2. Normal size with default status bar.
+        let mut normal_buf = Vec::new();
+        draw_screen_with_size(
+            &mut normal_buf,
+            80,
+            24,
+            &state,
+            &input,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let normal_out = String::from_utf8(normal_buf).unwrap();
+        assert!(normal_out.contains("Time:"));
+        assert!(normal_out.contains("Air Traffic Control"));
+        assert!(normal_out.contains("@ A0"));
+        assert!(normal_out.contains("-> 5000ft"));
+        assert!(normal_out.contains("Ready"));
+
+        // 3. Help hint state.
+        input.push_char('?');
+        let mut help_buf = Vec::new();
+        draw_screen_with_size(
+            &mut help_buf,
+            80,
+            24,
+            &state,
+            &input,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let help_out = String::from_utf8(help_buf).unwrap();
+        assert!(help_out.contains("plane letter"));
+
+        // 4. Error message state.
+        input.set_error("Invalid altitude");
+        let mut err_buf = Vec::new();
+        draw_screen_with_size(
+            &mut err_buf,
+            80,
+            24,
+            &state,
+            &input,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let err_out = String::from_utf8(err_buf).unwrap();
+        assert!(err_out.contains("Invalid altitude"));
+
+        // 5. Game over banner.
+        state.game_over = Some(GameOverReason::OutOfFuel { plane: 'c' });
+        let mut over_buf = Vec::new();
+        draw_screen_with_size(
+            &mut over_buf,
+            80,
+            24,
+            &state,
+            &input,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let over_out = String::from_utf8(over_buf).unwrap();
+        assert!(over_out.contains("GAME OVER:"));
+        assert!(over_out.contains("Final: 0 safe"));
+    }
 }

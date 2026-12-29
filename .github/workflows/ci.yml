@@ -27,7 +27,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -38,5 +41,19 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Run tests
-        run: cargo test --locked
+      - name: Run tests with coverage (>= 80% lines)
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set +e
+          cargo llvm-cov --locked --fail-under-lines 80 2>&1 | tee coverage.txt
+          status=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "## Code Coverage (minimum: 80% lines)"
+            echo '```text'
+            sed -n '/^Filename/,$p' coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f coverage.txt
+          exit "$status"
