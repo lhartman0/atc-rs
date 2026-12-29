@@ -491,6 +491,126 @@ fn delayed_beacon_command_executes_and_remarks_unmarked_plane() {
 }
 
 #[test]
+fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+    // Beacon 0 is at (12, 7); Beacon 1 is at (12, 17).
+    let b0 = Coord::new(12, 7);
+
+    // Geometry helper checks: cardinal, diagonal, behind, off-axis, same cell.
+    assert!(Direction::EAST.is_in_flight_path(Coord::new(5, 7), b0));
+    assert!(!Direction::WEST.is_in_flight_path(Coord::new(5, 7), b0));
+    assert!(!Direction::EAST.is_in_flight_path(Coord::new(5, 6), b0));
+    assert!(!Direction::EAST.is_in_flight_path(b0, b0)); // already on beacon
+    assert!(Direction::NORTH_WEST.is_in_flight_path(Coord::new(15, 10), b0));
+    assert!(!Direction::NORTH_WEST.is_in_flight_path(Coord::new(15, 9), b0)); // same quadrant, off 45 deg
+    assert!(!Direction::SOUTH_EAST.is_in_flight_path(Coord::new(15, 10), b0)); // opposite ray
+
+    let mut state = GameState::new_empty(map, Rng::from_seed(1));
+    // Place Jet 'a' at (15, 9) heading North-West (off diagonal from b0 at (12, 7)).
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(15, 9),
+        Direction::NORTH_WEST,
+        5,
+        Destination::Exit(0),
+        false,
+    ));
+
+    // All delayable command variants reject off-path beacons and leave plane unchanged.
+    for cmd in [
+        PlaneCommand::TurnTo {
+            dir: Direction::NORTH,
+            at_beacon: Some(0),
+        },
+        PlaneCommand::TurnRelative {
+            clockwise: true,
+            steps: 1,
+            at_beacon: Some(0),
+        },
+        PlaneCommand::TurnTowards {
+            target: NavTarget::Exit(0),
+            at_beacon: Some(0),
+        },
+        PlaneCommand::Circle {
+            dir: CircleDir::Left,
+            at_beacon: Some(0),
+        },
+    ] {
+        let err = state.apply_command('a', cmd).unwrap_err();
+        assert_eq!(err.message, "Beacon is not in flight path");
+        assert!(state.find_plane('a').unwrap().delayed.is_none());
+    }
+
+    // Move 'a' onto the exact 45-degree diagonal (15, 10) -> (12, 7): now accepted.
+    state.airborne[0].pos = Coord::new(15, 10);
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::NORTH,
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap();
+    assert!(state.find_plane('a').unwrap().delayed.is_some());
+
+    // Rejected off-path command (beacon 1 at (12, 17)) preserves the existing delayed command.
+    let err = state
+        .apply_command(
+            'a',
+            PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at_beacon: Some(1),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.message, "Beacon is not in flight path");
+    assert_eq!(state.find_plane('a').unwrap().delayed.unwrap().beacon, 0);
+
+    // Already standing on beacon 0 is rejected (strictly ahead required).
+    state.airborne[0].pos = b0;
+    let err = state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.message, "Beacon is not in flight path");
+
+    // Queueing a delayed command cancels an active immediate circle so the plane stays on path.
+    state.airborne[0].pos = Coord::new(10, 7);
+    state.airborne[0].dir = Direction::EAST;
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at_beacon: None,
+            },
+        )
+        .unwrap();
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap();
+    state.step(); // (11, 7) still East
+    state.step(); // (12, 7) reaches beacon 0
+    state.step(); // triggers turn South -> (12, 8)
+    let p = state.find_plane('a').unwrap();
+    assert_eq!(p.pos, Coord::new(12, 8));
+    assert_eq!(p.dir, Direction::SOUTH);
+}
+
+#[test]
 fn circling_orbits_in_four_move_loop() {
     let map = load_builtin_map("default").unwrap().unwrap();
     let mut state = GameState::new_empty(map, Rng::from_seed(1));
@@ -758,8 +878,9 @@ fn beacon_placement_rules_and_immediate_command_usability() {
     assert_eq!(state.beacons_added, 1);
     assert_eq!(state.score_game_name(), "default+1b");
 
-    // Delayed command on the freshly placed beacon #2 works immediately.
-    state
+    // Delayed command on beacon #2 cannot target a plane already standing on it,
+    // but works immediately for an approaching plane on its flight path.
+    assert!(state
         .apply_command(
             'a',
             PlaneCommand::TurnTo {
@@ -767,15 +888,35 @@ fn beacon_placement_rules_and_immediate_command_usability() {
                 at_beacon: Some(2),
             },
         )
-        .unwrap();
-    state.step(); // triggers turn South at (18, 7) and moves to (18, 8)
-    let p = state.find_plane('a').unwrap();
-    assert_eq!(p.pos, Coord::new(18, 8));
-    assert_eq!(p.dir, Direction::SOUTH);
+        .is_err());
 
-    // Now that plane moved off (18, 7), radar renders `*2` at col 36..38 on row 7.
+    state.step(); // 'a' moves off (18, 7) to (19, 7); radar now renders `*2` at col 36..38 on row 7.
     let radar = render_radar_plain(&state);
     assert_eq!(&radar[7][36..38], "*2");
+
+    state.airborne.push(make_plane(
+        1,
+        PlaneKind::Jet,
+        Coord::new(17, 7),
+        Direction::EAST,
+        5,
+        Destination::Exit(4),
+        false,
+    ));
+    state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at_beacon: Some(2),
+            },
+        )
+        .unwrap();
+    state.step(); // 'b' reaches (18, 7)
+    state.step(); // triggers turn South at (18, 7) and moves to (18, 8)
+    let p = state.find_plane('b').unwrap();
+    assert_eq!(p.pos, Coord::new(18, 8));
+    assert_eq!(p.dir, Direction::SOUTH);
 
     // Placing a second beacon updates score tag to `default+2b`.
     assert_eq!(state.place_beacon(Coord::new(5, 5)), Ok(3));
@@ -1247,10 +1388,11 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
     assert_eq!(state.find_plane('a').unwrap().target_altitude, 4);
 
     // Airborne plane commands: Climb/Descend bounds, Mark/Ignore/Unmark, TurnRelative, TurnTowards, info_line.
+    // Place 'b' at (12, 10) heading North so beacon 0 at (12, 7) lies directly in its flight path.
     state.airborne.push(make_plane(
         1,
         PlaneKind::Jet,
-        Coord::new(15, 10),
+        Coord::new(12, 10),
         Direction::NORTH,
         5,
         Destination::Exit(0),

@@ -648,7 +648,7 @@ impl GameState {
             }
         }
 
-        // Validate optional beacon delay index first.
+        // Validate optional beacon delay index and flight path first.
         let beacon_pos = match &cmd {
             PlaneCommand::Circle {
                 at_beacon: Some(b), ..
@@ -668,6 +668,12 @@ impl GameState {
                     .get(*b)
                     .map(|beacon| beacon.pos)
                     .ok_or_else(|| CommandError::new(format!("No beacon #{}", b)))?;
+                if !plane_snapshot
+                    .dir
+                    .is_in_flight_path(plane_snapshot.pos, pos)
+                {
+                    return Err(CommandError::new("Beacon is not in flight path"));
+                }
                 Some((*b, pos))
             }
             _ => None,
@@ -735,6 +741,7 @@ impl GameState {
             | PlaneCommand::TurnTowards { .. } => {
                 let action = resolved_heading.unwrap();
                 if let Some((b_idx, _)) = beacon_pos {
+                    p.heading_cmd = HeadingCommand::Maintain;
                     p.delayed = Some(DelayedCommand {
                         beacon: b_idx,
                         action,

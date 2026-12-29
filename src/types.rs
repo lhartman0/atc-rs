@@ -131,6 +131,21 @@ impl Direction {
         let sector = ((angle / (std::f64::consts::TAU / 8.0)).round() as u8) % MAX_DIR;
         Some(Self(sector))
     }
+
+    /// Returns `true` if `target` lies strictly ahead of `from` along this exact compass ray,
+    /// matching classic BSD `atc` (`delayb` in `input.c`).
+    pub const fn is_in_flight_path(self, from: Coord, target: Coord) -> bool {
+        let dx = target.x - from.x;
+        let dy = target.y - from.y;
+        let (step_x, step_y) = self.delta();
+        if dx.signum() != step_x || dy.signum() != step_y {
+            return false;
+        }
+        if dx != 0 && dy != 0 && dx.abs() != dy.abs() {
+            return false;
+        }
+        true
+    }
 }
 
 impl fmt::Display for Direction {
