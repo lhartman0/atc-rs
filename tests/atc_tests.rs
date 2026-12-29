@@ -1584,3 +1584,404 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
     }
     assert!(!full.try_spawn_plane());
 }
+
+#[test]
+fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_and_turn_changes() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+
+    for (status_cmd, expected_dimmed) in [
+        (PlaneCommand::Unmark, PlaneStatus::Unmarked),
+        (PlaneCommand::Ignore, PlaneStatus::Ignored),
+    ] {
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            Coord::new(12, 10),
+            Direction::NORTH,
+            5,
+            Destination::Exit(0),
+            false,
+        ));
+
+        // SetAltitude to a different altitude marks the plane.
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+        state
+            .apply_command('a', PlaneCommand::SetAltitude(6))
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Aborting an active climb (altitude=5, target=6 -> Climb(0) sets target=5) marks the plane.
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state.apply_command('a', PlaneCommand::Climb(0)).unwrap();
+        assert_eq!(state.find_plane('a').unwrap().target_altitude, 5);
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Climb to a new altitude marks the plane.
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state.apply_command('a', PlaneCommand::Climb(2)).unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Descend to a new altitude marks the plane.
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state.apply_command('a', PlaneCommand::Descend(1)).unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Immediate TurnTo to a new heading marks the plane.
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::EAST,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Aborting an active turn (dir=NORTH, heading_cmd=TurnTo(EAST)) back to NORTH marks the plane.
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::NORTH,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Immediate TurnRelative marks the plane.
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnRelative {
+                    clockwise: true,
+                    steps: 2,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Immediate TurnTowards (plane at (12, 10) planned EAST, beacon 0 at (12, 7) is NORTH) marks.
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTowards {
+                    target: NavTarget::Beacon(0),
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Stopping a Circle with a same-heading TurnTo marks the plane.
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Right,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::NORTH,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Cancelling a pending delayed @b0 command with a same-heading immediate turn marks the plane.
+        state.airborne[0].heading_cmd = HeadingCommand::Maintain;
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::SOUTH,
+                    at_beacon: Some(0),
+                },
+            )
+            .unwrap();
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::NORTH,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert!(state.find_plane('a').unwrap().delayed.is_none());
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+    }
+}
+
+#[test]
+fn default_mode_does_not_auto_mark_on_noops_circle_delayed_or_errors() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+
+    for (status_cmd, expected_dimmed) in [
+        (PlaneCommand::Unmark, PlaneStatus::Unmarked),
+        (PlaneCommand::Ignore, PlaneStatus::Ignored),
+    ] {
+        // Beacon 0 is at (12, 7). Place Jet 'a' at (12, 10) heading NORTH (straight toward beacon 0).
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            Coord::new(12, 10),
+            Direction::NORTH,
+            5,
+            Destination::Exit(0),
+            false,
+        ));
+        state.apply_command('a', status_cmd.clone()).unwrap();
+
+        // Redundant altitude commands (already at and targeting 5).
+        state
+            .apply_command('a', PlaneCommand::SetAltitude(5))
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+        state.apply_command('a', PlaneCommand::Climb(0)).unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+        state.apply_command('a', PlaneCommand::Descend(0)).unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        // Same-heading TurnTo while Maintain with no delayed command.
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::NORTH,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        // Same-heading TurnTowards while already planned NORTH with no delayed command.
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTowards {
+                    target: NavTarget::Beacon(0),
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        // Redundant TurnTo matching an already-active TurnTo target.
+        state.airborne[0].heading_cmd = HeadingCommand::TurnTo(Direction::EAST);
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::EAST,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        // Immediate Circle commands never auto-mark.
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Right,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Left,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        // Delayed @bN commands (Turn and Circle) never auto-mark when queued.
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::SOUTH,
+                    at_beacon: Some(0),
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnRelative {
+                    clockwise: true,
+                    steps: 2,
+                    at_beacon: Some(0),
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTowards {
+                    target: NavTarget::Exit(0),
+                    at_beacon: Some(0),
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Right,
+                    at_beacon: Some(0),
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        // Rejected/invalid commands leave status unchanged.
+        assert!(state
+            .apply_command('a', PlaneCommand::SetAltitude(10))
+            .is_err());
+        assert!(state.apply_command('a', PlaneCommand::Climb(5)).is_err());
+        assert!(state.apply_command('a', PlaneCommand::Descend(6)).is_err());
+        assert!(state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::SOUTH,
+                    at_beacon: Some(9),
+                },
+            )
+            .is_err());
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+    }
+}
+
+#[test]
+fn delayed_beacon_command_keeps_ignored_plane_ignored_on_execution() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+    let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+    // Beacon 0 is at (12, 7). Place Jet 'a' at (11, 7) heading East.
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(11, 7),
+        Direction::EAST,
+        5,
+        Destination::Exit(4),
+        false,
+    ));
+
+    state.apply_command('a', PlaneCommand::Ignore).unwrap();
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap();
+    assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Ignored);
+
+    state.step(); // reaches (12, 7)
+    state.step(); // triggers delayed turn South at (12, 7), moves to (12, 8), stays Ignored!
+    let p = state.find_plane('a').unwrap();
+    assert_eq!(p.pos, Coord::new(12, 8));
+    assert_eq!(p.dir, Direction::SOUTH);
+    assert!(p.delayed.is_none());
+    assert_eq!(p.status, PlaneStatus::Ignored);
+}
+
+#[test]
+fn classic_mode_does_not_auto_mark_on_altitude_or_turn_commands() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+
+    for (status_cmd, expected_dimmed) in [
+        (PlaneCommand::Unmark, PlaneStatus::Unmarked),
+        (PlaneCommand::Ignore, PlaneStatus::Ignored),
+    ] {
+        let mut state =
+            GameState::new_empty(map.clone(), Rng::from_seed(1)).with_classic_mode(true);
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            Coord::new(12, 10),
+            Direction::NORTH,
+            5,
+            Destination::Exit(0),
+            false,
+        ));
+        state.apply_command('a', status_cmd.clone()).unwrap();
+
+        state
+            .apply_command('a', PlaneCommand::SetAltitude(7))
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        state.apply_command('a', PlaneCommand::Climb(1)).unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        state.apply_command('a', PlaneCommand::Descend(2)).unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::EAST,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnRelative {
+                    clockwise: false,
+                    steps: 2,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTowards {
+                    target: NavTarget::Exit(0),
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+    }
+}
