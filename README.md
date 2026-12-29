@@ -11,6 +11,7 @@ A faithful Rust port of the classic BSD Games **Air Traffic Controller (`atc`)**
 - **Classic interactive single-key command completion**:
   - Supports all immediate (`a`, `ac`/`a+`, `ad`/`a-`, `m`, `i`, `u`) and delayable (`c`, `cl`, `cr`, `t<dir>`, `tl`/`t-`, `tr`/`t+`, `tL`, `tR`, `tt[abe*]`) commands plus beacon delays (`abN` / `@bN`).
   - Live `?` context-sensitive help, token-level `Backspace`, empty `Enter` fast-forward, and `Ctrl-L` redraw.
+- **Earned live beacons**: Earn beacon credits on an exponential curve (`3, 9, 21, 45, ...` safe planes), then press `*` or `Tab` to place new beacons live on the radar with arrow/`hjkl` keys or mouse click (up to 10 total beacons `*0`–`*9`). High scores from runs with placed beacons are tagged (e.g., `default+2b`).
 - **Classic CLI options** (`-u`/`-?`, `-l`, `-s`/`-t`, `-p`, `-g`/`-f <game>`, `-r <seed>`) and high-score tracking.
 
 ## Quick Start
@@ -46,6 +47,7 @@ All commands begin with a plane letter (`a`–`z`, case-insensitive).
 | `c` / `cl` / `cr` | Circle (clockwise by default, or left/right) |
 | `ab<n>` / `@b<n>` | Append to any turn/circle to execute upon reaching beacon `#n` |
 | `m` / `i` / `u` | Mark / Ignore / Unmark plane |
+| `*` / `Tab` (empty) | Enter live beacon-placement mode (arrows/`hjkl`/click, `Enter` place, `Esc` cancel) |
 | `?` | Show valid next keys |
 | `Enter` (empty) | Advance clock immediately (fast-forward) |
 | `Ctrl-L` / `Ctrl-C` | Redraw screen / Quit |
