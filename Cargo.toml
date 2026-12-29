@@ -1,0 +1,13 @@
+[package]
+name = "atc-rs"
+version = "0.1.0"
+edition = "2021"
+description = "A faithful Rust port of the classic BSD Games Air Traffic Controller (atc) terminal game"
+license = "BSD-3-Clause"
+
+[[bin]]
+name = "atc"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = "0.28"

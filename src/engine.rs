@@ -1,0 +1,777 @@
+use std::fmt;
+
+use crate::map::AirspaceMap;
+use crate::rng::Rng;
+use crate::types::{
+    CircleDir, Coord, DelayedCommand, Destination, Direction, HeadingCommand, NavTarget, PlaneKind,
+    PlaneStatus,
+};
+
+pub const MAX_ALTITUDE: i32 = 9;
+pub const ENTRY_ALTITUDE: i32 = 7;
+pub const EXIT_ALTITUDE: i32 = 9;
+pub const LOW_FUEL_THRESHOLD: i32 = 15;
+pub const MAX_PLANES: usize = 26;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plane {
+    pub id: u8,
+    pub kind: PlaneKind,
+    pub status: PlaneStatus,
+    pub pos: Coord,
+    pub dir: Direction,
+    pub heading_cmd: HeadingCommand,
+    pub delayed: Option<DelayedCommand>,
+    pub altitude: i32,
+    pub target_altitude: i32,
+    pub fuel: i32,
+    pub origin: Destination,
+    pub destination: Destination,
+    pub on_ground: bool,
+    pub move_parity: u32,
+}
+
+impl Plane {
+    pub fn letter(&self) -> char {
+        match self.kind {
+            PlaneKind::Jet => (b'a' + self.id) as char,
+            PlaneKind::Prop => (b'A' + self.id) as char,
+        }
+    }
+
+    pub fn is_low_fuel(&self) -> bool {
+        !self.on_ground && self.fuel <= LOW_FUEL_THRESHOLD
+    }
+
+    /// Effective heading the plane will have once any current immediate turn completes.
+    pub fn planned_heading(&self) -> Direction {
+        match self.heading_cmd {
+            HeadingCommand::TurnTo(d) => d,
+            _ => self.dir,
+        }
+    }
+
+    /// Classic BSD `atc` information-panel command string.
+    pub fn info_command_string(&self) -> String {
+        if let Some(delayed) = self.delayed {
+            let act = match delayed.action {
+                HeadingCommand::Circle(CircleDir::Left) => "Circle L".to_string(),
+                HeadingCommand::Circle(CircleDir::Right) => "Circle".to_string(),
+                HeadingCommand::TurnTo(d) => format!("{}", d.degrees()),
+                HeadingCommand::Maintain => String::new(),
+            };
+            return format!("{} @ b{}", act, delayed.beacon);
+        }
+
+        match self.heading_cmd {
+            HeadingCommand::Circle(CircleDir::Left) => "Circle L".to_string(),
+            HeadingCommand::Circle(CircleDir::Right) => "Circle".to_string(),
+            HeadingCommand::TurnTo(d) => format!("{}", d.degrees()),
+            HeadingCommand::Maintain => {
+                if self.status == PlaneStatus::Marked {
+                    String::new()
+                } else {
+                    "---------".to_string()
+                }
+            }
+        }
+    }
+
+    /// Classic BSD `atc` information-panel line, e.g. `B4*A0: Circle @ b1`.
+    pub fn info_line(&self) -> String {
+        let fuel_mark = if self.is_low_fuel() { '*' } else { ' ' };
+        let cmd = self.info_command_string();
+        if cmd.is_empty() {
+            format!("{}{}{}{}:", self.letter(), self.altitude, fuel_mark, self.destination)
+        } else {
+            format!(
+                "{}{}{}{}: {}",
+                self.letter(),
+                self.altitude,
+                fuel_mark,
+                self.destination,
+                cmd
+            )
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameOverReason {
+    OutOfFuel { plane: char },
+    CrashGround { plane: char },
+    CrashAirportDir { plane: char, airport: usize },
+    WrongAirport { plane: char, airport: usize },
+    WrongExit { plane: char, exit: usize },
+    WrongExitAltitude { plane: char, exit: usize, altitude: i32 },
+    LeftArena { plane: char },
+    Collision { plane1: char, plane2: char },
+}
+
+impl fmt::Display for GameOverReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfFuel { plane } => write!(f, "Plane '{}' ran out of fuel.", plane),
+            Self::CrashGround { plane } => write!(f, "Plane '{}' crashed into the ground.", plane),
+            Self::CrashAirportDir { plane, airport } => write!(
+                f,
+                "Plane '{}' crashed attempting to land at airport #{} in the wrong direction.",
+                plane, airport
+            ),
+            Self::WrongAirport { plane, airport } => write!(
+                f,
+                "Plane '{}' landed at the wrong airport (#{}).",
+                plane, airport
+            ),
+            Self::WrongExit { plane, exit } => write!(
+                f,
+                "Plane '{}' left the arena through the wrong exit (#{}).",
+                plane, exit
+            ),
+            Self::WrongExitAltitude {
+                plane,
+                exit,
+                altitude,
+            } => write!(
+                f,
+                "Plane '{}' left exit #{} at {}000 feet (must be 9000 feet).",
+                plane, exit, altitude
+            ),
+            Self::LeftArena { plane } => {
+                write!(f, "Plane '{}' flew out of the flight arena.", plane)
+            }
+            Self::Collision { plane1, plane2 } => {
+                write!(f, "Plane '{}' and Plane '{}' collided.", plane1, plane2)
+            }
+        }
+    }
+}
+
+/// High-level semantic command ready to be applied to a plane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaneCommand {
+    SetAltitude(i32),
+    Climb(i32),
+    Descend(i32),
+    Mark,
+    Ignore,
+    Unmark,
+    Circle {
+        dir: CircleDir,
+        at_beacon: Option<usize>,
+    },
+    TurnTo {
+        dir: Direction,
+        at_beacon: Option<usize>,
+    },
+    TurnRelative {
+        clockwise: bool,
+        steps: u8,
+        at_beacon: Option<usize>,
+    },
+    TurnTowards {
+        target: NavTarget,
+        at_beacon: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandError {
+    pub message: String,
+}
+
+impl CommandError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+        }
+    }
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+pub struct GameState {
+    pub map: AirspaceMap,
+    pub rng: Rng,
+    pub clock: u32,
+    pub safe_planes: u32,
+    pub next_plane_tick: u32,
+    pub next_plane_id: u8,
+    pub airborne: Vec<Plane>,
+    pub ground: Vec<Plane>,
+    pub game_over: Option<GameOverReason>,
+}
+
+impl GameState {
+    pub fn new(map: AirspaceMap, rng: Rng) -> Self {
+        let mut state = Self {
+            map,
+            rng,
+            clock: 0,
+            safe_planes: 0,
+            next_plane_tick: 0,
+            next_plane_id: 0,
+            airborne: Vec::new(),
+            ground: Vec::new(),
+            game_over: None,
+        };
+        // Spawn an initial aircraft so the radar is immediately active.
+        state.try_spawn_plane();
+        state.schedule_next_plane();
+        state
+    }
+
+    /// Construct an empty game state without auto-spawning (useful for deterministic unit tests).
+    pub fn new_empty(map: AirspaceMap, rng: Rng) -> Self {
+        Self {
+            map,
+            rng,
+            clock: 0,
+            safe_planes: 0,
+            next_plane_tick: u32::MAX,
+            next_plane_id: 0,
+            airborne: Vec::new(),
+            ground: Vec::new(),
+            game_over: None,
+        }
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.game_over.is_some()
+    }
+
+    pub fn find_plane(&self, letter: char) -> Option<&Plane> {
+        let lower = letter.to_ascii_lowercase();
+        if !lower.is_ascii_lowercase() {
+            return None;
+        }
+        let id = (lower as u8) - b'a';
+        self.airborne
+            .iter()
+            .chain(self.ground.iter())
+            .find(|p| p.id == id)
+    }
+
+    fn find_plane_mut(&mut self, letter: char) -> Option<&mut Plane> {
+        let lower = letter.to_ascii_lowercase();
+        if !lower.is_ascii_lowercase() {
+            return None;
+        }
+        let id = (lower as u8) - b'a';
+        self.airborne
+            .iter_mut()
+            .chain(self.ground.iter_mut())
+            .find(|p| p.id == id)
+    }
+
+    fn is_id_in_use(&self, id: u8) -> bool {
+        self.airborne
+            .iter()
+            .chain(self.ground.iter())
+            .any(|p| p.id == id)
+    }
+
+    fn allocate_plane_id(&mut self) -> Option<u8> {
+        for offset in 0..MAX_PLANES {
+            let candidate = ((self.next_plane_id as usize + offset) % MAX_PLANES) as u8;
+            if !self.is_id_in_use(candidate) {
+                self.next_plane_id = ((candidate as usize + 1) % MAX_PLANES) as u8;
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn schedule_next_plane(&mut self) {
+        let span = (self.map.newplane_interval as usize).saturating_mul(2).max(1);
+        let delay = 1 + self.rng.gen_range(span) as u32;
+        self.next_plane_tick = self.clock.saturating_add(delay);
+    }
+
+    pub fn too_close(p1: &Plane, p2: &Plane) -> bool {
+        (p1.pos.x - p2.pos.x).abs() <= 1
+            && (p1.pos.y - p2.pos.y).abs() <= 1
+            && (p1.altitude - p2.altitude).abs() <= 1
+    }
+
+    fn too_close_to_point(&self, pos: Coord, altitude: i32) -> bool {
+        self.airborne.iter().any(|p| {
+            (p.pos.x - pos.x).abs() <= 1
+                && (p.pos.y - pos.y).abs() <= 1
+                && (p.altitude - altitude).abs() <= 1
+        })
+    }
+
+    fn portal_by_index(&self, idx: usize) -> Destination {
+        if idx < self.map.exits.len() {
+            Destination::Exit(idx)
+        } else {
+            Destination::Airport(idx - self.map.exits.len())
+        }
+    }
+
+    pub fn try_spawn_plane(&mut self) -> bool {
+        let total_portals = self.map.exits.len() + self.map.airports.len();
+        if total_portals < 2 {
+            return false;
+        }
+        let Some(id) = self.allocate_plane_id() else {
+            return false;
+        };
+
+        let start_choice = self.rng.gen_range(total_portals);
+        let mut chosen_origin: Option<usize> = None;
+
+        for attempt in 0..total_portals {
+            let idx = (start_choice + attempt) % total_portals;
+            match self.portal_by_index(idx) {
+                Destination::Exit(e_idx) => {
+                    let exit = &self.map.exits[e_idx];
+                    if !self.too_close_to_point(exit.pos, ENTRY_ALTITUDE) {
+                        chosen_origin = Some(idx);
+                        break;
+                    }
+                }
+                Destination::Airport(a_idx) => {
+                    let busy = self
+                        .ground
+                        .iter()
+                        .any(|p| p.origin == Destination::Airport(a_idx));
+                    if !busy {
+                        chosen_origin = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some(origin_idx) = chosen_origin else {
+            // Reclaim ID on failed spawn so numbering does not skip needlessly.
+            self.next_plane_id = id;
+            return false;
+        };
+
+        let mut dest_idx = self.rng.gen_range(total_portals - 1);
+        if dest_idx >= origin_idx {
+            dest_idx += 1;
+        }
+
+        let origin = self.portal_by_index(origin_idx);
+        let destination = self.portal_by_index(dest_idx);
+        let kind = if self.rng.gen_bool() {
+            PlaneKind::Jet
+        } else {
+            PlaneKind::Prop
+        };
+        let fuel = self.map.initial_fuel();
+        let move_parity = self.clock % 2;
+
+        match origin {
+            Destination::Exit(e_idx) => {
+                let exit = &self.map.exits[e_idx];
+                self.airborne.push(Plane {
+                    id,
+                    kind,
+                    status: PlaneStatus::Marked,
+                    pos: exit.pos,
+                    dir: exit.dir,
+                    heading_cmd: HeadingCommand::Maintain,
+                    delayed: None,
+                    altitude: ENTRY_ALTITUDE,
+                    target_altitude: ENTRY_ALTITUDE,
+                    fuel,
+                    origin,
+                    destination,
+                    on_ground: false,
+                    move_parity,
+                });
+            }
+            Destination::Airport(a_idx) => {
+                let airport = &self.map.airports[a_idx];
+                self.ground.push(Plane {
+                    id,
+                    kind,
+                    status: PlaneStatus::Marked,
+                    pos: airport.pos,
+                    dir: airport.dir,
+                    heading_cmd: HeadingCommand::Maintain,
+                    delayed: None,
+                    altitude: 0,
+                    target_altitude: 0,
+                    fuel,
+                    origin,
+                    destination,
+                    on_ground: true,
+                    move_parity,
+                });
+            }
+        }
+
+        true
+    }
+
+    pub fn resolve_nav_target(&self, target: NavTarget) -> Result<Coord, CommandError> {
+        match target {
+            NavTarget::Beacon(idx) => self
+                .map
+                .beacons
+                .get(idx)
+                .map(|b| b.pos)
+                .ok_or_else(|| CommandError::new(format!("No beacon #{}", idx))),
+            NavTarget::Airport(idx) => self
+                .map
+                .airports
+                .get(idx)
+                .map(|a| a.pos)
+                .ok_or_else(|| CommandError::new(format!("No airport #{}", idx))),
+            NavTarget::Exit(idx) => self
+                .map
+                .exits
+                .get(idx)
+                .map(|e| e.pos)
+                .ok_or_else(|| CommandError::new(format!("No exit #{}", idx))),
+        }
+    }
+
+    /// Apply a validated command to the specified plane.
+    pub fn apply_command(
+        &mut self,
+        plane_letter: char,
+        cmd: PlaneCommand,
+    ) -> Result<(), CommandError> {
+        let Some(plane_snapshot) = self.find_plane(plane_letter).cloned() else {
+            return Err(CommandError::new(format!(
+                "No plane '{}'",
+                plane_letter.to_ascii_lowercase()
+            )));
+        };
+
+        if plane_snapshot.on_ground {
+            match cmd {
+                PlaneCommand::SetAltitude(alt) => {
+                    if alt <= 0 || alt > MAX_ALTITUDE {
+                        return Err(CommandError::new(
+                            "Waiting planes must be given a takeoff altitude of 1-9",
+                        ));
+                    }
+                    let p = self.find_plane_mut(plane_letter).unwrap();
+                    p.target_altitude = alt;
+                    return Ok(());
+                }
+                PlaneCommand::Climb(delta) => {
+                    if delta <= 0 || delta > MAX_ALTITUDE {
+                        return Err(CommandError::new("Invalid takeoff climb altitude"));
+                    }
+                    let p = self.find_plane_mut(plane_letter).unwrap();
+                    p.target_altitude = delta.min(MAX_ALTITUDE);
+                    return Ok(());
+                }
+                _ => {
+                    return Err(CommandError::new(
+                        "Plane is waiting at airport; can only be told to take off (a1-a9)",
+                    ));
+                }
+            }
+        }
+
+        // Validate optional beacon delay index first.
+        let beacon_pos = match &cmd {
+            PlaneCommand::Circle {
+                at_beacon: Some(b), ..
+            }
+            | PlaneCommand::TurnTo {
+                at_beacon: Some(b), ..
+            }
+            | PlaneCommand::TurnRelative {
+                at_beacon: Some(b), ..
+            }
+            | PlaneCommand::TurnTowards {
+                at_beacon: Some(b), ..
+            } => {
+                let pos = self
+                    .map
+                    .beacons
+                    .get(*b)
+                    .map(|beacon| beacon.pos)
+                    .ok_or_else(|| CommandError::new(format!("No beacon #{}", b)))?;
+                Some((*b, pos))
+            }
+            _ => None,
+        };
+
+        // Precompute geometric target before mutating plane.
+        let resolved_heading: Option<HeadingCommand> = match &cmd {
+            PlaneCommand::Circle { dir, .. } => Some(HeadingCommand::Circle(*dir)),
+            PlaneCommand::TurnTo { dir, .. } => Some(HeadingCommand::TurnTo(*dir)),
+            PlaneCommand::TurnRelative {
+                clockwise, steps, ..
+            } => {
+                let base = plane_snapshot.planned_heading();
+                let new_dir = if *clockwise {
+                    base.turn_cw(*steps)
+                } else {
+                    base.turn_ccw(*steps)
+                };
+                Some(HeadingCommand::TurnTo(new_dir))
+            }
+            PlaneCommand::TurnTowards { target, .. } => {
+                let target_pos = self.resolve_nav_target(*target)?;
+                let origin_pos = beacon_pos
+                    .map(|(_, pos)| pos)
+                    .unwrap_or(plane_snapshot.pos);
+                let dir = Direction::towards(origin_pos, target_pos).ok_or_else(|| {
+                    CommandError::new("Plane is already at the target location")
+                })?;
+                Some(HeadingCommand::TurnTo(dir))
+            }
+            _ => None,
+        };
+
+        let p = self.find_plane_mut(plane_letter).unwrap();
+        match cmd {
+            PlaneCommand::SetAltitude(alt) => {
+                if !(0..=MAX_ALTITUDE).contains(&alt) {
+                    return Err(CommandError::new("Altitude must be between 0 and 9"));
+                }
+                p.target_altitude = alt;
+            }
+            PlaneCommand::Climb(delta) => {
+                let next = p.altitude + delta;
+                if next > MAX_ALTITUDE {
+                    return Err(CommandError::new("Cannot climb above 9000 feet"));
+                }
+                p.target_altitude = next;
+            }
+            PlaneCommand::Descend(delta) => {
+                let next = p.altitude - delta;
+                if next < 0 {
+                    return Err(CommandError::new("Cannot descend below 0 feet"));
+                }
+                p.target_altitude = next;
+            }
+            PlaneCommand::Mark => {
+                p.status = PlaneStatus::Marked;
+            }
+            PlaneCommand::Ignore => {
+                p.status = PlaneStatus::Ignored;
+            }
+            PlaneCommand::Unmark => {
+                p.status = PlaneStatus::Unmarked;
+            }
+            PlaneCommand::Circle { .. }
+            | PlaneCommand::TurnTo { .. }
+            | PlaneCommand::TurnRelative { .. }
+            | PlaneCommand::TurnTowards { .. } => {
+                let action = resolved_heading.unwrap();
+                if let Some((b_idx, _)) = beacon_pos {
+                    p.delayed = Some(DelayedCommand {
+                        beacon: b_idx,
+                        action,
+                    });
+                } else {
+                    p.delayed = None;
+                    p.heading_cmd = action;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Advance the airspace simulation by one tick.
+    pub fn step(&mut self) {
+        if self.game_over.is_some() {
+            return;
+        }
+
+        self.clock = self.clock.saturating_add(1);
+
+        // 1. Launch waiting planes that have been cleared for takeoff.
+        let mut remaining_ground = Vec::with_capacity(self.ground.len());
+        let mut newly_launched = Vec::new();
+        for mut plane in self.ground.drain(..) {
+            if plane.target_altitude > 0 {
+                plane.on_ground = false;
+                plane.altitude = 1;
+                plane.move_parity = self.clock % 2;
+                newly_launched.push(plane);
+            } else {
+                remaining_ground.push(plane);
+            }
+        }
+        self.ground = remaining_ground;
+
+        // 2. Move airborne planes.
+        let mut next_airborne = Vec::with_capacity(self.airborne.len() + newly_launched.len());
+        let mut airborne_iter = std::mem::take(&mut self.airborne).into_iter();
+        let mut abort_reason: Option<GameOverReason> = None;
+
+        for mut plane in &mut airborne_iter {
+            let should_move = match plane.kind {
+                PlaneKind::Jet => true,
+                PlaneKind::Prop => (self.clock + plane.move_parity) % 2 == 0,
+            };
+
+            if !should_move {
+                next_airborne.push(plane);
+                continue;
+            }
+
+            // Consume fuel.
+            plane.fuel -= 1;
+            if plane.fuel < 0 {
+                let letter = plane.letter();
+                next_airborne.push(plane);
+                abort_reason = Some(GameOverReason::OutOfFuel { plane: letter });
+                break;
+            }
+
+            // Change altitude by at most 1000 feet per movement.
+            if plane.altitude < plane.target_altitude {
+                plane.altitude += 1;
+            } else if plane.altitude > plane.target_altitude {
+                plane.altitude -= 1;
+            }
+
+            // Trigger delayed beacon command when directly over that beacon.
+            if let Some(delayed) = plane.delayed {
+                if let Some(beacon) = self.map.beacons.get(delayed.beacon) {
+                    if plane.pos == beacon.pos {
+                        plane.heading_cmd = delayed.action;
+                        plane.delayed = None;
+                        if plane.status == PlaneStatus::Unmarked {
+                            plane.status = PlaneStatus::Marked;
+                        }
+                    }
+                }
+            }
+
+            // Update heading (max 90 degrees per movement).
+            match plane.heading_cmd {
+                HeadingCommand::Maintain => {}
+                HeadingCommand::TurnTo(target) => {
+                    plane.dir = plane.dir.step_toward(target);
+                    if plane.dir == target {
+                        plane.heading_cmd = HeadingCommand::Maintain;
+                    }
+                }
+                HeadingCommand::Circle(CircleDir::Left) => {
+                    plane.dir = plane.dir.turn_ccw(2);
+                }
+                HeadingCommand::Circle(CircleDir::Right) => {
+                    plane.dir = plane.dir.turn_cw(2);
+                }
+            }
+
+            // Advance position.
+            let (dx, dy) = plane.dir.delta();
+            plane.pos.x += dx;
+            plane.pos.y += dy;
+
+            // Check landing / ground crash.
+            if plane.altitude == 0 {
+                if let Some(airport_idx) = self.map.airport_at(plane.pos) {
+                    let airport = &self.map.airports[airport_idx];
+                    if plane.destination != Destination::Airport(airport_idx) {
+                        let letter = plane.letter();
+                        next_airborne.push(plane);
+                        abort_reason = Some(GameOverReason::WrongAirport {
+                            plane: letter,
+                            airport: airport_idx,
+                        });
+                        break;
+                    }
+                    if plane.dir != airport.dir {
+                        let letter = plane.letter();
+                        next_airborne.push(plane);
+                        abort_reason = Some(GameOverReason::CrashAirportDir {
+                            plane: letter,
+                            airport: airport_idx,
+                        });
+                        break;
+                    }
+                    // Safe landing!
+                    self.safe_planes += 1;
+                    continue;
+                } else {
+                    let letter = plane.letter();
+                    next_airborne.push(plane);
+                    abort_reason = Some(GameOverReason::CrashGround { plane: letter });
+                    break;
+                }
+            }
+
+            // Check arena border / exit.
+            if !self.map.is_inside_strict(plane.pos) {
+                if let Some(exit_idx) = self.map.exit_at(plane.pos) {
+                    if plane.destination != Destination::Exit(exit_idx) {
+                        let letter = plane.letter();
+                        next_airborne.push(plane);
+                        abort_reason = Some(GameOverReason::WrongExit {
+                            plane: letter,
+                            exit: exit_idx,
+                        });
+                        break;
+                    }
+                    if plane.altitude != EXIT_ALTITUDE {
+                        let letter = plane.letter();
+                        let altitude = plane.altitude;
+                        next_airborne.push(plane);
+                        abort_reason = Some(GameOverReason::WrongExitAltitude {
+                            plane: letter,
+                            exit: exit_idx,
+                            altitude,
+                        });
+                        break;
+                    }
+                    // Safe exit!
+                    self.safe_planes += 1;
+                    continue;
+                } else {
+                    let letter = plane.letter();
+                    next_airborne.push(plane);
+                    abort_reason = Some(GameOverReason::LeftArena { plane: letter });
+                    break;
+                }
+            }
+
+            next_airborne.push(plane);
+        }
+
+        next_airborne.extend(airborne_iter);
+        next_airborne.extend(newly_launched);
+        self.airborne = next_airborne;
+
+        if let Some(reason) = abort_reason {
+            self.game_over = Some(reason);
+            return;
+        }
+
+        // 3. Check mid-air collisions (adjacency in all 3 dimensions).
+        for i in 0..self.airborne.len() {
+            for j in (i + 1)..self.airborne.len() {
+                if Self::too_close(&self.airborne[i], &self.airborne[j]) {
+                    self.game_over = Some(GameOverReason::Collision {
+                        plane1: self.airborne[i].letter(),
+                        plane2: self.airborne[j].letter(),
+                    });
+                    return;
+                }
+            }
+        }
+
+        // 4. Spawn new plane when timer elapses.
+        if self.clock >= self.next_plane_tick {
+            if self.try_spawn_plane() {
+                self.schedule_next_plane();
+            } else {
+                // Retry on the next tick if all entry points are currently busy.
+                self.next_plane_tick = self.clock.saturating_add(1);
+            }
+        }
+    }
+}

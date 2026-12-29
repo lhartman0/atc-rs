@@ -1,0 +1,180 @@
+use std::env;
+use std::process;
+
+use atc_rs::engine::GameState;
+use atc_rs::map::{builtin_game_names, resolve_map};
+use atc_rs::rng::Rng;
+use atc_rs::score::{
+    current_username, data_dir, default_score_path, format_score_table, load_scores, record_score,
+    ScoreEntry,
+};
+use atc_rs::ui;
+
+fn print_usage(prog: &str) {
+    eprintln!(
+        "usage: {} [-u?lstp] [-gf game] [-r seed]\n\
+         \n\
+         Options:\n\
+         \x20 -u, -?, --help   Print this usage message and exit\n\
+         \x20 -l               List available games (first is default) and exit\n\
+         \x20 -s, -t           Print high-score table and exit\n\
+         \x20 -p               Print data directory path and exit\n\
+         \x20 -g, -f <game>    Play the named game (or path to a custom map file)\n\
+         \x20 -r <seed>        Set deterministic random seed",
+        prog
+    );
+}
+
+#[derive(Default)]
+struct CliOptions {
+    show_usage: bool,
+    list_games: bool,
+    show_scores: bool,
+    print_path: bool,
+    game: Option<String>,
+    seed: Option<u64>,
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, String> {
+    let mut opts = CliOptions::default();
+    let mut iter = args.into_iter();
+    let _prog = iter.next();
+
+    while let Some(arg) = iter.next() {
+        if arg == "--help" {
+            opts.show_usage = true;
+            continue;
+        }
+        if arg == "--version" {
+            println!("atc-rs {}", env!("CARGO_PKG_VERSION"));
+            process::exit(0);
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            return Err(format!("Unexpected argument '{}'", arg));
+        }
+
+        let chars: Vec<char> = arg[1..].chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                'u' | '?' => opts.show_usage = true,
+                'l' => opts.list_games = true,
+                's' | 't' => opts.show_scores = true,
+                'p' => opts.print_path = true,
+                'g' | 'f' => {
+                    let rest: String = chars[i + 1..].iter().collect();
+                    let val = if !rest.is_empty() {
+                        rest
+                    } else {
+                        iter.next()
+                            .ok_or_else(|| format!("Option '-{}' requires a game name", chars[i]))?
+                    };
+                    opts.game = Some(val);
+                    break;
+                }
+                'r' => {
+                    let rest: String = chars[i + 1..].iter().collect();
+                    let val = if !rest.is_empty() {
+                        rest
+                    } else {
+                        iter.next()
+                            .ok_or_else(|| "Option '-r' requires a numeric seed".to_string())?
+                    };
+                    let seed = val
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid random seed '{}'", val))?;
+                    opts.seed = Some(seed);
+                    break;
+                }
+                other => {
+                    return Err(format!("Unknown option '-{}'", other));
+                }
+            }
+            i += 1;
+        }
+    }
+
+    Ok(opts)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let prog = args.first().map(|s| s.as_str()).unwrap_or("atc");
+
+    let opts = match parse_args(args.clone()) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            print_usage(prog);
+            process::exit(1);
+        }
+    };
+
+    if opts.show_usage {
+        print_usage(prog);
+        return;
+    }
+
+    if opts.list_games {
+        for name in builtin_game_names() {
+            println!("{}", name);
+        }
+        return;
+    }
+
+    if opts.print_path {
+        println!("{}", data_dir().display());
+        return;
+    }
+
+    if opts.show_scores {
+        let scores = load_scores(&default_score_path());
+        print!("{}", format_score_table(&scores));
+        return;
+    }
+
+    let (map, is_official) = match resolve_map(opts.game.as_deref()) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("{}", err);
+            process::exit(1);
+        }
+    };
+
+    let rng = match opts.seed {
+        Some(seed) => Rng::from_seed(seed),
+        None => Rng::from_entropy(),
+    };
+
+    let game_name = map.name.clone();
+    let state = GameState::new(map, rng);
+
+    match ui::run_interactive(state) {
+        Ok(res) => {
+            if let Some(reason) = &res.reason {
+                println!("{}", reason);
+            }
+            println!(
+                "Game '{}': {} plane(s) safe in {} ticks.",
+                game_name, res.safe_planes, res.time_ticks
+            );
+
+            if is_official && !res.quit_early {
+                let entry = ScoreEntry {
+                    user: current_username(),
+                    game: game_name,
+                    safe_planes: res.safe_planes,
+                    time_ticks: res.time_ticks,
+                    real_secs: res.real_secs,
+                };
+                if let Err(err) = record_score(&default_score_path(), entry) {
+                    eprintln!("Warning: could not save score: {}", err);
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("Terminal error: {}", err);
+            process::exit(1);
+        }
+    }
+}

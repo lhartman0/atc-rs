@@ -1,0 +1,507 @@
+use crate::engine::PlaneCommand;
+use crate::types::{CircleDir, Direction, NavTarget};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavKind {
+    Beacon,
+    Airport,
+    Exit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParserState {
+    Plane,
+    Action,
+    AltMode,
+    AltRel { climb: bool },
+    CircleDir,
+    TurnMode,
+    TurnRelDir { clockwise: bool },
+    TurnTowardsKind,
+    TurnTowardsNum { kind: NavKind },
+    DelayOpt,
+    DelayObj,
+    DelayNum,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frame {
+    state: ParserState,
+    display: String,
+    plane: Option<char>,
+    command: Option<PlaneCommand>,
+}
+
+/// Interactive BSD `atc` command completion state machine.
+///
+/// Mirrors the classic single-key completion interface:
+/// - Typing valid keys advances the state machine and expands readable text.
+/// - Typing `?` surfaces context-sensitive valid next keys.
+/// - Backspace pops the last semantic token cleanly.
+/// - Pressing Enter on an empty buffer signals a clock fast-forward tick.
+#[derive(Debug, Clone)]
+pub struct CommandInput {
+    stack: Vec<Frame>,
+    pub help_hint: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// Empty Enter: advance game clock immediately.
+    FastForward,
+    /// Valid syntactically complete command ready for semantic execution.
+    Command { plane: char, command: PlaneCommand },
+    /// Command is incomplete and cannot yet be submitted.
+    Incomplete(String),
+}
+
+impl Default for CommandInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommandInput {
+    pub fn new() -> Self {
+        Self {
+            stack: vec![Frame {
+                state: ParserState::Plane,
+                display: String::new(),
+                plane: None,
+                command: None,
+            }],
+            help_hint: None,
+            error_message: None,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.stack.truncate(1);
+        self.help_hint = None;
+        self.error_message = None;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stack.len() == 1
+    }
+
+    fn current(&self) -> &Frame {
+        self.stack.last().expect("stack never empty")
+    }
+
+    pub fn display_text(&self) -> String {
+        let mut out = String::new();
+        for f in &self.stack {
+            out.push_str(&f.display);
+        }
+        out
+    }
+
+    pub fn backspace(&mut self) {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+        }
+        self.help_hint = None;
+        self.error_message = None;
+    }
+
+    pub fn set_error(&mut self, msg: impl Into<String>) {
+        self.error_message = Some(msg.into());
+        self.help_hint = None;
+    }
+
+    /// Context-sensitive `?` completion string for the current state.
+    pub fn available_help(&self) -> &'static str {
+        match self.current().state {
+            ParserState::Plane => "a-z (plane letter) | <Enter> fast-forward | Ctrl-C quit",
+            ParserState::Action => "a(ltitude) c(ircle) t(urn) m(ark) i(gnore) u(nmark)",
+            ParserState::AltMode => "0-9 (feet x1000) c/+ (climb) d/- (descend)",
+            ParserState::AltRel { .. } => "0-9 (relative feet x1000)",
+            ParserState::CircleDir => "l(eft) r(ight) a/@ (at beacon) <Enter>",
+            ParserState::TurnMode => {
+                "wedcxzaq (heading) l/-(left) r/+(right) L/R(90 deg) t(owards)"
+            }
+            ParserState::TurnRelDir { .. } => "wedcxzq (angle) a/@ (at beacon) <Enter>",
+            ParserState::TurnTowardsKind => "a(irport) b/*(beacon) e(xit)",
+            ParserState::TurnTowardsNum { .. } => "0-9 (target number)",
+            ParserState::DelayOpt => "a/@ (at beacon) <Enter>",
+            ParserState::DelayObj => "b/* (beacon)",
+            ParserState::DelayNum => "0-9 (beacon number)",
+            ParserState::Done => "<Enter> to execute | <Backspace> to edit",
+        }
+    }
+
+    /// Process a single typed character. Returns `true` if accepted or `?` help requested.
+    pub fn push_char(&mut self, ch: char) -> bool {
+        if ch == '?' {
+            self.help_hint = Some(self.available_help().to_string());
+            self.error_message = None;
+            return true;
+        }
+
+        self.help_hint = None;
+        self.error_message = None;
+
+        let cur = self.current().clone();
+        let next_frame = match cur.state {
+            ParserState::Plane => {
+                if ch.is_ascii_alphabetic() {
+                    let letter = ch.to_ascii_lowercase();
+                    Some(Frame {
+                        state: ParserState::Action,
+                        display: format!("{}: ", letter),
+                        plane: Some(letter),
+                        command: None,
+                    })
+                } else {
+                    None
+                }
+            }
+            ParserState::Action => match ch.to_ascii_lowercase() {
+                'a' => Some(Frame {
+                    state: ParserState::AltMode,
+                    display: "altitude ".to_string(),
+                    plane: cur.plane,
+                    command: None,
+                }),
+                'c' => Some(Frame {
+                    state: ParserState::CircleDir,
+                    display: "circle ".to_string(),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::Circle {
+                        dir: CircleDir::Right,
+                        at_beacon: None,
+                    }),
+                }),
+                't' => Some(Frame {
+                    state: ParserState::TurnMode,
+                    display: "turn ".to_string(),
+                    plane: cur.plane,
+                    command: None,
+                }),
+                'm' => Some(Frame {
+                    state: ParserState::Done,
+                    display: "mark".to_string(),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::Mark),
+                }),
+                'i' => Some(Frame {
+                    state: ParserState::Done,
+                    display: "ignore".to_string(),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::Ignore),
+                }),
+                'u' => Some(Frame {
+                    state: ParserState::Done,
+                    display: "unmark".to_string(),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::Unmark),
+                }),
+                _ => None,
+            },
+            ParserState::AltMode => match ch {
+                '0'..='9' => {
+                    let n = (ch as u8 - b'0') as i32;
+                    Some(Frame {
+                        state: ParserState::Done,
+                        display: format!("{}000 feet", n),
+                        plane: cur.plane,
+                        command: Some(PlaneCommand::SetAltitude(n)),
+                    })
+                }
+                'c' | 'C' | '+' => Some(Frame {
+                    state: ParserState::AltRel { climb: true },
+                    display: "climb ".to_string(),
+                    plane: cur.plane,
+                    command: None,
+                }),
+                'd' | 'D' | '-' => Some(Frame {
+                    state: ParserState::AltRel { climb: false },
+                    display: "descend ".to_string(),
+                    plane: cur.plane,
+                    command: None,
+                }),
+                _ => None,
+            },
+            ParserState::AltRel { climb } => match ch {
+                '0'..='9' => {
+                    let n = (ch as u8 - b'0') as i32;
+                    let cmd = if climb {
+                        PlaneCommand::Climb(n)
+                    } else {
+                        PlaneCommand::Descend(n)
+                    };
+                    Some(Frame {
+                        state: ParserState::Done,
+                        display: format!("{}000 feet", n),
+                        plane: cur.plane,
+                        command: Some(cmd),
+                    })
+                }
+                _ => None,
+            },
+            ParserState::CircleDir => match ch.to_ascii_lowercase() {
+                'l' => Some(Frame {
+                    state: ParserState::DelayOpt,
+                    display: "left ".to_string(),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::Circle {
+                        dir: CircleDir::Left,
+                        at_beacon: None,
+                    }),
+                }),
+                'r' => Some(Frame {
+                    state: ParserState::DelayOpt,
+                    display: "right ".to_string(),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::Circle {
+                        dir: CircleDir::Right,
+                        at_beacon: None,
+                    }),
+                }),
+                'a' | '@' => Some(Frame {
+                    state: ParserState::DelayObj,
+                    display: "at ".to_string(),
+                    plane: cur.plane,
+                    command: cur.command,
+                }),
+                _ => None,
+            },
+            ParserState::TurnMode => match ch {
+                'L' => Some(Frame {
+                    state: ParserState::DelayOpt,
+                    display: "hard left ".to_string(),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::TurnRelative {
+                        clockwise: false,
+                        steps: 2,
+                        at_beacon: None,
+                    }),
+                }),
+                'R' => Some(Frame {
+                    state: ParserState::DelayOpt,
+                    display: "hard right ".to_string(),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::TurnRelative {
+                        clockwise: true,
+                        steps: 2,
+                        at_beacon: None,
+                    }),
+                }),
+                'l' | '-' => Some(Frame {
+                    state: ParserState::TurnRelDir { clockwise: false },
+                    display: "left ".to_string(),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::TurnRelative {
+                        clockwise: false,
+                        steps: 1,
+                        at_beacon: None,
+                    }),
+                }),
+                'r' | '+' => Some(Frame {
+                    state: ParserState::TurnRelDir { clockwise: true },
+                    display: "right ".to_string(),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::TurnRelative {
+                        clockwise: true,
+                        steps: 1,
+                        at_beacon: None,
+                    }),
+                }),
+                't' | 'T' => Some(Frame {
+                    state: ParserState::TurnTowardsKind,
+                    display: "towards ".to_string(),
+                    plane: cur.plane,
+                    command: None,
+                }),
+                other => Direction::from_key(other).map(|dir| Frame {
+                    state: ParserState::DelayOpt,
+                    display: format!("{} ", dir.degrees()),
+                    plane: cur.plane,
+                    command: Some(PlaneCommand::TurnTo {
+                        dir,
+                        at_beacon: None,
+                    }),
+                }),
+            },
+            ParserState::TurnRelDir { clockwise } => match ch.to_ascii_lowercase() {
+                // Classic BSD `atc` disambiguates `a` as "at" here (e.g., `atlab1`).
+                'a' | '@' => Some(Frame {
+                    state: ParserState::DelayObj,
+                    display: "at ".to_string(),
+                    plane: cur.plane,
+                    command: cur.command,
+                }),
+                other => Direction::from_key(other).map(|dir| {
+                    let steps = dir.index();
+                    Frame {
+                        state: ParserState::DelayOpt,
+                        display: format!("{} deg ", dir.degrees()),
+                        plane: cur.plane,
+                        command: Some(PlaneCommand::TurnRelative {
+                            clockwise,
+                            steps,
+                            at_beacon: None,
+                        }),
+                    }
+                }),
+            },
+            ParserState::TurnTowardsKind => match ch.to_ascii_lowercase() {
+                'a' => Some(Frame {
+                    state: ParserState::TurnTowardsNum {
+                        kind: NavKind::Airport,
+                    },
+                    display: "airport ".to_string(),
+                    plane: cur.plane,
+                    command: None,
+                }),
+                'b' | '*' => Some(Frame {
+                    state: ParserState::TurnTowardsNum {
+                        kind: NavKind::Beacon,
+                    },
+                    display: "beacon ".to_string(),
+                    plane: cur.plane,
+                    command: None,
+                }),
+                'e' => Some(Frame {
+                    state: ParserState::TurnTowardsNum {
+                        kind: NavKind::Exit,
+                    },
+                    display: "exit ".to_string(),
+                    plane: cur.plane,
+                    command: None,
+                }),
+                _ => None,
+            },
+            ParserState::TurnTowardsNum { kind } => match ch {
+                '0'..='9' => {
+                    let idx = (ch as u8 - b'0') as usize;
+                    let target = match kind {
+                        NavKind::Beacon => NavTarget::Beacon(idx),
+                        NavKind::Airport => NavTarget::Airport(idx),
+                        NavKind::Exit => NavTarget::Exit(idx),
+                    };
+                    Some(Frame {
+                        state: ParserState::DelayOpt,
+                        display: format!("#{} ", idx),
+                        plane: cur.plane,
+                        command: Some(PlaneCommand::TurnTowards {
+                            target,
+                            at_beacon: None,
+                        }),
+                    })
+                }
+                _ => None,
+            },
+            ParserState::DelayOpt => match ch.to_ascii_lowercase() {
+                'a' | '@' => Some(Frame {
+                    state: ParserState::DelayObj,
+                    display: "at ".to_string(),
+                    plane: cur.plane,
+                    command: cur.command,
+                }),
+                _ => None,
+            },
+            ParserState::DelayObj => match ch.to_ascii_lowercase() {
+                'b' | '*' => Some(Frame {
+                    state: ParserState::DelayNum,
+                    display: "beacon ".to_string(),
+                    plane: cur.plane,
+                    command: cur.command,
+                }),
+                _ => None,
+            },
+            ParserState::DelayNum => match ch {
+                '0'..='9' => {
+                    let b_idx = (ch as u8 - b'0') as usize;
+                    let updated_cmd = cur.command.map(|cmd| attach_delay(cmd, b_idx));
+                    Some(Frame {
+                        state: ParserState::Done,
+                        display: format!("#{}", b_idx),
+                        plane: cur.plane,
+                        command: updated_cmd,
+                    })
+                }
+                _ => None,
+            },
+            ParserState::Done => None,
+        };
+
+        if let Some(frame) = next_frame {
+            self.stack.push(frame);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Submit the current command buffer (Enter key).
+    pub fn submit(&mut self) -> SubmitOutcome {
+        if self.is_empty() {
+            self.help_hint = None;
+            self.error_message = None;
+            return SubmitOutcome::FastForward;
+        }
+
+        let cur = self.current();
+        let can_submit = matches!(
+            cur.state,
+            ParserState::CircleDir
+                | ParserState::TurnRelDir { .. }
+                | ParserState::DelayOpt
+                | ParserState::Done
+        );
+
+        if can_submit {
+            if let (Some(plane), Some(command)) = (cur.plane, cur.command.clone()) {
+                return SubmitOutcome::Command { plane, command };
+            }
+        }
+
+        let msg = format!("Incomplete command (expected: {})", self.available_help());
+        self.error_message = Some(msg.clone());
+        SubmitOutcome::Incomplete(msg)
+    }
+
+    /// Convenience helper for tests: feed a string of keystrokes and submit.
+    pub fn parse_str(input: &str) -> Result<(char, PlaneCommand), String> {
+        let mut ci = Self::new();
+        for ch in input.chars() {
+            if !ci.push_char(ch) {
+                return Err(format!("Unexpected character '{}' in '{}'", ch, input));
+            }
+        }
+        match ci.submit() {
+            SubmitOutcome::Command { plane, command } => Ok((plane, command)),
+            SubmitOutcome::FastForward => Err("Empty command".to_string()),
+            SubmitOutcome::Incomplete(msg) => Err(msg),
+        }
+    }
+}
+
+fn attach_delay(cmd: PlaneCommand, beacon: usize) -> PlaneCommand {
+    match cmd {
+        PlaneCommand::Circle { dir, .. } => PlaneCommand::Circle {
+            dir,
+            at_beacon: Some(beacon),
+        },
+        PlaneCommand::TurnTo { dir, .. } => PlaneCommand::TurnTo {
+            dir,
+            at_beacon: Some(beacon),
+        },
+        PlaneCommand::TurnRelative {
+            clockwise, steps, ..
+        } => PlaneCommand::TurnRelative {
+            clockwise,
+            steps,
+            at_beacon: Some(beacon),
+        },
+        PlaneCommand::TurnTowards { target, .. } => PlaneCommand::TurnTowards {
+            target,
+            at_beacon: Some(beacon),
+        },
+        other => other,
+    }
+}

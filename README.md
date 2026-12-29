@@ -1,0 +1,51 @@
+# atc-rs
+
+A faithful Rust port of the classic BSD Games **Air Traffic Controller (`atc`)** terminal game, originally written by Ed James (UC Berkeley, 1986).
+
+## Features
+
+- **All 15 classic BSD Games airspaces** bundled (`default`, `easy`, `crossover`, `Killer`, `game_2`, `Atlantis`, `OHare`, `Tic-Tac-Toe`, `airports`, `box`, `crosshatch`, `game_3`, `game_4`, `novice`, `two-corners`) plus support for loading custom `.atc` map files.
+- **Faithful simulation rules**:
+  - Jets (`a`–`z`) move every tick; Prop planes (`A`–`Z`) move every other tick.
+  - Max 90° turn rate per movement, 1000 ft altitude step per movement, fuel tracking with low-fuel `*` alerts, 3D collision detection, airport takeoffs & directional landings, and 9000 ft exit clearances.
+- **Classic interactive single-key command completion**:
+  - Supports all immediate (`a`, `ac`/`a+`, `ad`/`a-`, `m`, `i`, `u`) and delayable (`c`, `cl`, `cr`, `t<dir>`, `tl`/`t-`, `tr`/`t+`, `tL`, `tR`, `tt[abe*]`) commands plus beacon delays (`abN` / `@bN`).
+  - Live `?` context-sensitive help, token-level `Backspace`, empty `Enter` fast-forward, and `Ctrl-L` redraw.
+- **Classic CLI options** (`-u`/`-?`, `-l`, `-s`/`-t`, `-p`, `-g`/`-f <game>`, `-r <seed>`) and high-score tracking.
+
+## Quick Start
+
+```bash
+# List all 15 available games
+cargo run -- -l
+
+# Play the default airspace
+cargo run
+
+# Play a specific game with a deterministic seed
+cargo run -- -g easy -r 42
+
+# View high scores
+cargo run -- -s
+```
+
+## Controls & Command Reference
+
+All commands begin with a plane letter (`a`–`z`, case-insensitive).
+
+| Command | Meaning |
+| --- | --- |
+| `a<0-9>` | Climb/descend to altitude (thousands of feet) |
+| `ac<n>` / `a+<n>` | Climb by `n` thousand feet |
+| `ad<n>` / `a-<n>` | Descend by `n` thousand feet |
+| `t<dir>` | Turn to compass heading (`wedcxzaq`: `w`=0° N, `d`=90° E, `x`=180° S, `a`=270° W) |
+| `tl` / `t-` `[dir]` | Turn left 45° (or relative angle) |
+| `tr` / `t+` `[dir]` | Turn right 45° (or relative angle) |
+| `tL` / `tR` | Hard left / hard right (90°) |
+| `tt[abe*]<n>` | Turn towards airport / beacon / exit `#n` |
+| `c` / `cl` / `cr` | Circle (clockwise by default, or left/right) |
+| `ab<n>` / `@b<n>` | Append to any turn/circle to execute upon reaching beacon `#n` |
+| `m` / `i` / `u` | Mark / Ignore / Unmark plane |
+| `?` | Show valid next keys |
+| `Enter` (empty) | Advance clock immediately (fast-forward) |
+| `Ctrl-L` / `Ctrl-C` | Redraw screen / Quit |
