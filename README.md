@@ -50,4 +50,4 @@ All commands begin with a plane letter (`a`–`z`, case-insensitive).
 | `*` / `Tab` (empty) | Enter live beacon-placement mode (arrows/`hjkl`/click, `Enter` place, `Esc` cancel) |
 | `?` | Show valid next keys |
 | `Enter` (empty) | Advance clock immediately (fast-forward) |
-| `Ctrl-L` / `Ctrl-C` | Redraw screen / Quit |
+| `Ctrl-L` / `Ctrl-C` | Redraw screen / Quit (`y/n` confirmation) |

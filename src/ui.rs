@@ -273,6 +273,7 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
 
     let mut input = CommandInput::new();
     let mut cursor = BeaconCursor::new(&state.map);
+    let mut confirm_quit = false;
     let mut last_status = format!(
         "Arena: {} (update every {}s)",
         state.map.name, state.map.update_secs
@@ -287,6 +288,7 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
         &state,
         &input,
         cursor,
+        confirm_quit,
         &last_status,
         tick_interval,
         last_tick,
@@ -294,12 +296,14 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
 
     loop {
         if state.is_over() {
+            confirm_quit = false;
             cursor.deactivate(&mut stdout)?;
             draw_screen(
                 &mut stdout,
                 &state,
                 &input,
                 cursor,
+                confirm_quit,
                 &last_status,
                 tick_interval,
                 last_tick,
@@ -337,6 +341,7 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
                         &mut state,
                         &mut input,
                         &mut cursor,
+                        &mut confirm_quit,
                         &mut last_status,
                         &mut last_tick,
                         &mut stdout,
@@ -349,13 +354,14 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
                         &state,
                         &input,
                         cursor,
+                        confirm_quit,
                         &last_status,
                         tick_interval,
                         last_tick,
                     )?;
                 }
                 Event::Mouse(mouse) => {
-                    if cursor.active {
+                    if cursor.active && !confirm_quit {
                         handle_mouse(
                             mouse,
                             &mut state,
@@ -369,6 +375,7 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
                             &state,
                             &input,
                             cursor,
+                            confirm_quit,
                             &last_status,
                             tick_interval,
                             last_tick,
@@ -382,6 +389,7 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
                         &state,
                         &input,
                         cursor,
+                        confirm_quit,
                         &last_status,
                         tick_interval,
                         last_tick,
@@ -399,6 +407,7 @@ pub fn run_interactive(mut state: GameState) -> io::Result<RunResult> {
                 &state,
                 &input,
                 cursor,
+                confirm_quit,
                 &last_status,
                 tick_interval,
                 last_tick,
@@ -459,19 +468,53 @@ fn handle_mouse<W: Write>(
     Ok(())
 }
 
-/// Returns `true` if the user requested to quit.
+/// Returns `true` if the user confirmed quitting.
+#[allow(clippy::too_many_arguments)]
 fn handle_key<W: Write>(
     key: KeyEvent,
     state: &mut GameState,
     input: &mut CommandInput,
     cursor: &mut BeaconCursor,
+    confirm_quit: &mut bool,
     last_status: &mut String,
     last_tick: &mut Instant,
     stdout: &mut W,
 ) -> io::Result<bool> {
+    if *confirm_quit {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('d') => return Ok(true),
+                KeyCode::Char('c') => return Ok(false),
+                KeyCode::Char('l') => {
+                    queue!(stdout, Clear(ClearType::All))?;
+                    return Ok(false);
+                }
+                _ => {
+                    *confirm_quit = false;
+                    return Ok(false);
+                }
+            }
+        }
+        return match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y')
+                if !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                Ok(true)
+            }
+            _ => {
+                *confirm_quit = false;
+                Ok(false)
+            }
+        };
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
-            KeyCode::Char('c') | KeyCode::Char('d') => return Ok(true),
+            KeyCode::Char('c') => {
+                *confirm_quit = true;
+                return Ok(false);
+            }
+            KeyCode::Char('d') => return Ok(true),
             KeyCode::Char('l') => {
                 queue!(stdout, Clear(ClearType::All))?;
                 return Ok(false);
@@ -576,11 +619,13 @@ fn handle_key<W: Write>(
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_screen(
     out: &mut Stdout,
     state: &GameState,
     input: &CommandInput,
     cursor: BeaconCursor,
+    confirm_quit: bool,
     last_status: &str,
     tick_interval: Duration,
     last_tick: Instant,
@@ -593,6 +638,7 @@ fn draw_screen(
         state,
         input,
         cursor,
+        confirm_quit,
         last_status,
         tick_interval,
         last_tick,
@@ -607,6 +653,7 @@ fn draw_screen_with_size<W: Write>(
     state: &GameState,
     input: &CommandInput,
     cursor: BeaconCursor,
+    confirm_quit: bool,
     last_status: &str,
     tick_interval: Duration,
     last_tick: Instant,
@@ -618,6 +665,11 @@ fn draw_screen_with_size<W: Write>(
     let min_h = radar_rows + 3;
 
     if term_w < min_w || term_h < min_h {
+        let line1 = if confirm_quit {
+            "Really quit? (y/n) "
+        } else {
+            "Resize your terminal or press Ctrl-C to quit."
+        };
         queue!(
             out,
             Clear(ClearType::All),
@@ -627,7 +679,7 @@ fn draw_screen_with_size<W: Write>(
                 term_w, term_h, min_w, min_h, map.name
             )),
             MoveTo(0, 1),
-            Print("Resize your terminal or press Ctrl-C to quit.")
+            Print(line1)
         )?;
         out.flush()?;
         return Ok(());
@@ -916,7 +968,11 @@ fn draw_screen_with_size<W: Write>(
             }
         }
     } else {
-        let prompt = format!("> {}_", input.display_text());
+        let prompt = if confirm_quit {
+            format!("> {}", input.display_text())
+        } else {
+            format!("> {}_", input.display_text())
+        };
         queue!(out, MoveTo(0, input_row))?;
         if input.error_message.is_some() {
             queue!(
@@ -960,6 +1016,17 @@ fn draw_screen_with_size<W: Write>(
                 )?;
             }
         }
+    }
+
+    if !state.is_over() && confirm_quit && input_row + 2 < term_h {
+        queue!(
+            out,
+            MoveTo(0, input_row + 2),
+            SetForegroundColor(Color::Yellow),
+            SetAttribute(Attribute::Bold),
+            Print(truncate("Really quit? (y/n) _", input_w)),
+            ResetColor
+        )?;
     }
 
     // 4. Author / Credit pane (bottom-right)
@@ -1054,26 +1121,45 @@ mod tests {
 
         let mut input = CommandInput::new();
         let mut cursor = BeaconCursor::new(&state.map);
+        let mut confirm_quit = false;
         let mut last_status = String::from("init");
         let mut last_tick = Instant::now();
         let mut buf: Vec<u8> = Vec::new();
 
-        // Ctrl-C and Ctrl-D request quit.
-        assert!(handle_key(
+        // Ctrl-C enters quit confirmation instead of quitting immediately; 'n' cancels.
+        assert!(!handle_key(
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
         )
         .unwrap());
+        assert!(confirm_quit);
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert!(!confirm_quit);
+        assert!(input.is_empty());
+
+        // Ctrl-D requests immediate quit.
         assert!(handle_key(
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1086,6 +1172,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1099,6 +1186,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1112,6 +1200,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1126,6 +1215,7 @@ mod tests {
                 &mut state,
                 &mut input,
                 &mut cursor,
+                &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
                 &mut buf,
@@ -1140,6 +1230,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1152,6 +1243,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1164,6 +1256,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1176,6 +1269,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1186,6 +1280,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1199,6 +1294,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1212,6 +1308,7 @@ mod tests {
                 &mut state,
                 &mut input,
                 &mut cursor,
+                &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
                 &mut buf,
@@ -1223,6 +1320,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1239,6 +1337,7 @@ mod tests {
                 &mut state,
                 &mut input,
                 &mut cursor,
+                &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
                 &mut buf,
@@ -1250,6 +1349,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1263,11 +1363,126 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_quit_confirmation_flow() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(11));
+        let mut input = CommandInput::new();
+        let mut cursor = BeaconCursor::new(&state.map);
+        let mut confirm_quit = false;
+        let mut last_status = String::from("init");
+        let mut last_tick = Instant::now();
+        let mut buf: Vec<u8> = Vec::new();
+
+        // Start typing a command; Ctrl-C should preserve the partial command buffer.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: ");
+
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert!(confirm_quit);
+        assert_eq!(input.display_text(), "a: ");
+
+        // Pressing Ctrl-C again keeps confirmation active without quitting.
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert!(confirm_quit);
+
+        // Ctrl-L clears/redraws while keeping confirmation active.
+        buf.clear();
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert!(confirm_quit);
+        assert!(!buf.is_empty());
+
+        // Non-y key (e.g. 'n', 'N', Esc, or other Ctrl key) cancels and does not leak into input.
+        for cancel_key in [
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        ] {
+            confirm_quit = true;
+            assert!(!handle_key(
+                cancel_key,
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap());
+            assert!(!confirm_quit);
+            assert_eq!(input.display_text(), "a: ");
+        }
+
+        // 'y', 'Y', and Ctrl-D confirm quitting.
+        for confirm_key in [
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        ] {
+            confirm_quit = true;
+            assert!(handle_key(
+                confirm_key,
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap());
+        }
+    }
+
+    #[test]
     fn beacon_cursor_mode_keyboard_mouse_and_notifications() {
         let map = load_builtin_map("default").unwrap().unwrap();
         let mut state = GameState::new_empty(map, Rng::from_seed(3));
         let mut input = CommandInput::new();
         let mut cursor = BeaconCursor::new(&state.map);
+        let mut confirm_quit = false;
         let mut last_status = String::from("init");
         let mut last_tick = Instant::now();
         let mut buf: Vec<u8> = Vec::new();
@@ -1278,6 +1493,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1314,6 +1530,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1338,6 +1555,7 @@ mod tests {
                 &mut state,
                 &mut input,
                 &mut cursor,
+                &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
                 &mut buf,
@@ -1351,6 +1569,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1364,6 +1583,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1375,6 +1595,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1466,6 +1687,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1476,6 +1698,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1488,6 +1711,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1499,6 +1723,7 @@ mod tests {
             &mut state,
             &mut input,
             &mut cursor,
+            &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
             &mut buf,
@@ -1586,7 +1811,7 @@ mod tests {
         let tick_interval = Duration::from_secs(5);
         let last_tick = Instant::now();
 
-        // 1. Terminal too small warning.
+        // 1. Terminal too small warning (normal and quit-confirm).
         let mut small_buf = Vec::new();
         draw_screen_with_size(
             &mut small_buf,
@@ -1595,6 +1820,7 @@ mod tests {
             &state,
             &input,
             cursor,
+            false,
             "Ready",
             tick_interval,
             last_tick,
@@ -1602,6 +1828,24 @@ mod tests {
         .unwrap();
         let small_out = String::from_utf8(small_buf).unwrap();
         assert!(small_out.contains("Terminal too small"));
+        assert!(small_out.contains("Ctrl-C to quit"));
+
+        let mut small_quit_buf = Vec::new();
+        draw_screen_with_size(
+            &mut small_quit_buf,
+            20,
+            8,
+            &state,
+            &input,
+            cursor,
+            true,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let small_quit_out = String::from_utf8(small_quit_buf).unwrap();
+        assert!(small_quit_out.contains("Really quit? (y/n)"));
 
         // 2. Normal size with default status bar.
         let mut normal_buf = Vec::new();
@@ -1612,6 +1856,7 @@ mod tests {
             &state,
             &input,
             cursor,
+            false,
             "Ready",
             tick_interval,
             last_tick,
@@ -1624,6 +1869,25 @@ mod tests {
         assert!(normal_out.contains("@ A0"));
         assert!(normal_out.contains("-> 5000ft"));
         assert!(normal_out.contains("Ready"));
+        assert!(!normal_out.contains("Really quit? (y/n)"));
+
+        // 2b. Normal size with quit confirmation active.
+        let mut quit_buf = Vec::new();
+        draw_screen_with_size(
+            &mut quit_buf,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            true,
+            "Ready",
+            tick_interval,
+            last_tick,
+        )
+        .unwrap();
+        let quit_out = String::from_utf8(quit_buf).unwrap();
+        assert!(quit_out.contains("Really quit? (y/n) _"));
 
         // 3. Help hint state.
         input.push_char('?');
@@ -1635,6 +1899,7 @@ mod tests {
             &state,
             &input,
             cursor,
+            false,
             "Ready",
             tick_interval,
             last_tick,
@@ -1654,6 +1919,7 @@ mod tests {
             &state,
             &input,
             cursor,
+            false,
             "Ready",
             tick_interval,
             last_tick,
@@ -1675,6 +1941,7 @@ mod tests {
             &state,
             &input,
             cursor,
+            false,
             "Ready",
             tick_interval,
             last_tick,
@@ -1694,6 +1961,7 @@ mod tests {
             &state,
             &input,
             cursor,
+            false,
             "Ready",
             tick_interval,
             last_tick,
@@ -1711,6 +1979,7 @@ mod tests {
             &state,
             &input,
             cursor,
+            false,
             "Ready",
             tick_interval,
             last_tick,
@@ -1730,6 +1999,7 @@ mod tests {
             &state,
             &input,
             cursor,
+            false,
             "Ready",
             tick_interval,
             last_tick,
