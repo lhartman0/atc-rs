@@ -853,10 +853,12 @@ impl GameState {
     /// - When a flight-plan-changing command (immediate or delayed, including ground takeoff
     ///   clearance) puts the plane on a deterministic safe course to land or exit at the required
     ///   altitude with sufficient fuel, the plane is automatically set to `PlaneStatus::Ignored`.
+    /// - When a delayed `@bN`/`@aN` command does not result in a safe exit or landing, a `Marked`
+    ///   or previously safe plane is automatically set to `PlaneStatus::Unmarked` so it stays
+    ///   dimmed until the delayed command triggers and re-marks it (explicitly `Ignored` off-course
+    ///   planes remain `Ignored`).
     /// - Otherwise, non-delayed altitude, turn, or circle changes automatically re-mark `Unmarked`
-    ///   and `Ignored` planes (and a delayed command that diverts a previously safe plane off
-    ///   course re-marks it as well). Explicit `Mark`/`Unmark`/`Ignore` commands are always
-    ///   honored as-is.
+    ///   and `Ignored` planes. Explicit `Mark`/`Unmark`/`Ignore` commands are always honored as-is.
     pub fn apply_command(
         &mut self,
         plane_letter: char,
@@ -1103,10 +1105,11 @@ impl GameState {
                         let p = self.find_plane(plane_letter).unwrap();
                         self.is_plane_on_safe_course(p)
                     };
+                    let p = self.find_plane_mut(plane_letter).unwrap();
                     if now_safe {
-                        self.find_plane_mut(plane_letter).unwrap().status = PlaneStatus::Ignored;
-                    } else if was_safe {
-                        self.find_plane_mut(plane_letter).unwrap().status = PlaneStatus::Marked;
+                        p.status = PlaneStatus::Ignored;
+                    } else if p.status == PlaneStatus::Marked || was_safe {
+                        p.status = PlaneStatus::Unmarked;
                     }
                 }
             }

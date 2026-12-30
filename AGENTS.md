@@ -87,7 +87,7 @@ Always run formatting, clippy (with `-D warnings`), and the full test suite befo
 - Terminal raw mode, alternate screen, cursor visibility, and mouse capture are managed exclusively through the RAII `TerminalGuard` in `src/ui.rs` so terminal state is always restored on exit or error.
 
 ### Game Modes & Classic Parity
-- **Default mode** adds enhancements over original BSD `atc`: earned live beacons (exponential milestones `3, 9, 21, 45, ...`, tagged as `<game>+<n>b` in scores), delayed airport commands/holding patterns, auto-ignoring planes placed on a safe course to land or exit (and auto-marking unmarked/ignored planes on other flight-plan changes), and active-command plane highlighting.
+- **Default mode** adds enhancements over original BSD `atc`: earned live beacons (exponential milestones `3, 9, 21, 45, ...`, tagged as `<game>+<n>b` in scores), delayed airport commands/holding patterns, auto-ignoring planes placed on a safe course to land or exit (auto-unmarking on off-course delayed commands, and auto-marking unmarked/ignored planes on other non-delayed flight-plan changes), and active-command plane highlighting.
 - **Classic mode (`-c` / `--classic`)** must cleanly disable all non-classic enhancements (`GameState::classic_mode`, `CommandInput::classic_mode`). Any new non-classic UX enhancement should respect `classic_mode` or be opt-in behind a flag like `UiOptions::highlight_commands` (`-H` / `--highlight`).
 - Preserve core BSD simulation invariants:
   - Jets (`a`–`z`) move every tick; prop planes (`A`–`Z`) move in global lockstep on even ticks.

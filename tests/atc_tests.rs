@@ -3424,7 +3424,8 @@ fn default_mode_auto_ignores_planes_on_safe_landing_and_holding_course() {
         },
     )
     .unwrap();
-    assert_eq!(hold.find_plane('a').unwrap().status, PlaneStatus::Marked);
+    // Not descending to 0 yet, so delayed airport hold auto-unmarks until triggered.
+    assert_eq!(hold.find_plane('a').unwrap().status, PlaneStatus::Unmarked);
 
     hold.apply_command('a', PlaneCommand::SetAltitude(0))
         .unwrap();
@@ -3440,7 +3441,7 @@ fn default_mode_auto_ignores_planes_on_safe_landing_and_holding_course() {
 }
 
 #[test]
-fn default_mode_auto_ignores_delayed_safe_courses_and_remarks_on_diversion() {
+fn default_mode_auto_ignores_delayed_safe_courses_and_unmarks_off_course_delays() {
     let map = load_builtin_map("default").unwrap().unwrap();
     // Beacon 0 is at (12, 7); Exit 0 is at (12, 0); Exit 2 is at (29, 7).
 
@@ -3497,12 +3498,50 @@ fn default_mode_auto_ignores_delayed_safe_courses_and_remarks_on_diversion() {
     assert!(!state.is_over());
     assert_eq!(state.safe_planes, 1);
 
-    // 2. Queuing a delayed diversion on a previously safe auto-ignored plane re-marks it immediately.
+    // 2. Queuing a delayed command on a Marked plane that does not safely land/exit auto-unmarks
+    //    it, and executing the delayed command at Beacon 0 re-marks it automatically.
+    let mut off_course = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    off_course.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(12, 9),
+        Direction::NORTH,
+        5,
+        Destination::Exit(2),
+        false,
+    ));
+    off_course
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::EAST,
+                at: Some(DelayLocation::Beacon(0)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        off_course.find_plane('a').unwrap().status,
+        PlaneStatus::Unmarked
+    );
+    off_course.step(); // (12, 8)
+    off_course.step(); // (12, 7) Beacon 0
+    assert_eq!(
+        off_course.find_plane('a').unwrap().status,
+        PlaneStatus::Unmarked
+    );
+    off_course.step(); // triggers turn EAST at (12, 7) -> (13, 7) and re-marks!
+    let p_off = off_course.find_plane('a').unwrap();
+    assert_eq!(p_off.pos, Coord::new(13, 7));
+    assert_eq!(p_off.dir, Direction::EAST);
+    assert_eq!(p_off.status, PlaneStatus::Marked);
+
+    // 3. Diverting a previously safe auto-ignored plane off course with a delayed command sets it
+    //    to Unmarked so it stays dimmed until Beacon 0 and re-marks when the diversion executes.
     let mut divert = GameState::new_empty(map, Rng::from_seed(1));
     divert.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
-        Coord::new(12, 10),
+        Coord::new(12, 9),
         Direction::NORTH,
         8,
         Destination::Exit(0),
@@ -3513,7 +3552,7 @@ fn default_mode_auto_ignores_delayed_safe_courses_and_remarks_on_diversion() {
         .unwrap();
     assert_eq!(divert.find_plane('a').unwrap().status, PlaneStatus::Ignored);
 
-    // Diverting East at Beacon 0 breaks the safe course to E0 -> immediately re-marks!
+    // Diverting East at Beacon 0 breaks the safe course to E0 -> Unmarked until Beacon 0 triggers.
     divert
         .apply_command(
             'a',
@@ -3523,6 +3562,13 @@ fn default_mode_auto_ignores_delayed_safe_courses_and_remarks_on_diversion() {
             },
         )
         .unwrap();
+    assert_eq!(
+        divert.find_plane('a').unwrap().status,
+        PlaneStatus::Unmarked
+    );
+    divert.step(); // (12, 8)
+    divert.step(); // (12, 7)
+    divert.step(); // triggers turn EAST -> (13, 7), re-marks!
     assert_eq!(divert.find_plane('a').unwrap().status, PlaneStatus::Marked);
 }
 
@@ -3741,6 +3787,19 @@ fn classic_mode_disables_auto_ignore_on_safe_exit_landing_delayed_and_takeoff() 
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
+                at: Some(DelayLocation::Beacon(0)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        delay_state.find_plane('a').unwrap().status,
+        PlaneStatus::Marked
+    );
+    delay_state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::WEST,
                 at: Some(DelayLocation::Beacon(0)),
             },
         )

@@ -1222,28 +1222,36 @@ fn handle_key<W: Write>(
             SubmitOutcome::Command { plane, command } => {
                 let text = input.display_text();
                 let is_explicit_ignore = matches!(command, PlaneCommand::Ignore);
-                let (was_ignored, was_safe) = state
+                let is_explicit_unmark = matches!(command, PlaneCommand::Unmark);
+                let (prev_status, was_safe) = state
                     .find_plane(plane)
-                    .map(|p| {
-                        (
-                            p.status == PlaneStatus::Ignored,
-                            state.is_plane_on_safe_course(p),
-                        )
-                    })
-                    .unwrap_or((false, false));
+                    .map(|p| (Some(p.status), state.is_plane_on_safe_course(p)))
+                    .unwrap_or((None, false));
                 match state.apply_command(plane, command) {
                     Ok(()) => {
-                        let auto_ignored = !state.classic_mode
-                            && !is_explicit_ignore
-                            && state.find_plane(plane).is_some_and(|p| {
-                                p.status == PlaneStatus::Ignored
-                                    && state.is_plane_on_safe_course(p)
-                                    && (!was_ignored || !was_safe)
-                            });
-                        *last_status = if auto_ignored {
-                            format!("Sent (auto-ignored): {}", text.trim_end())
+                        let status_tag = if state.classic_mode {
+                            None
+                        } else if let Some(p) = state.find_plane(plane) {
+                            if !is_explicit_ignore
+                                && p.status == PlaneStatus::Ignored
+                                && state.is_plane_on_safe_course(p)
+                                && (prev_status != Some(PlaneStatus::Ignored) || !was_safe)
+                            {
+                                Some("auto-ignored")
+                            } else if !is_explicit_unmark
+                                && p.status == PlaneStatus::Unmarked
+                                && prev_status != Some(PlaneStatus::Unmarked)
+                            {
+                                Some("auto-unmarked")
+                            } else {
+                                None
+                            }
                         } else {
-                            format!("Sent: {}", text)
+                            None
+                        };
+                        *last_status = match status_tag {
+                            Some(tag) => format!("Sent ({}): {}", tag, text.trim_end()),
+                            None => format!("Sent: {}", text),
                         };
                         input.clear();
                     }
@@ -5448,13 +5456,62 @@ mod tests {
         submit("aa9", &mut state, &mut input, &mut cursor, &mut last_status);
         assert_eq!(last_status, "Sent: a: altitude 9000 feet");
 
-        // 4. Explicit "ai" (Ignore) uses normal "Sent:" status even when on a safe course.
+        // 4. Explicit "ai" (Ignore) and "au" (Unmark) use normal "Sent:" status.
         submit("am", &mut state, &mut input, &mut cursor, &mut last_status);
         assert_eq!(last_status, "Sent: a: mark");
         submit("ai", &mut state, &mut input, &mut cursor, &mut last_status);
         assert_eq!(last_status, "Sent: a: ignore");
+        submit("au", &mut state, &mut input, &mut cursor, &mut last_status);
+        assert_eq!(last_status, "Sent: a: unmark");
 
-        // 5. Classic mode never reports auto-ignored.
+        // 5. Off-course delayed command on a Marked plane reports "Sent (auto-unmarked):"
+        //    and renders in bottom bar; re-issuing while already Unmarked uses normal "Sent:".
+        //    Plane 'a' at (10, 7) heading EAST toward Beacon 0 at (12, 7), alt 7.
+        submit("aa7", &mut state, &mut input, &mut cursor, &mut last_status);
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+        submit(
+            "atx@b0",
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+        );
+        assert_eq!(
+            last_status,
+            "Sent (auto-unmarked): a: turn 180 at beacon #0"
+        );
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Unmarked);
+
+        let mut unmark_rendered = Vec::new();
+        draw_screen_with_size(
+            &mut unmark_rendered,
+            100,
+            30,
+            &state,
+            &input,
+            cursor,
+            false,
+            &last_status,
+            Duration::from_secs(5),
+            Instant::now(),
+            UiOptions::default(),
+        )
+        .unwrap();
+        assert!(String::from_utf8(unmark_rendered)
+            .unwrap()
+            .contains("Sent (auto-unmarked): a: turn 180 at beacon #0"));
+
+        // Changing delayed turn while already Unmarked does not re-report auto-unmarked.
+        submit(
+            "atw@b0",
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+        );
+        assert_eq!(last_status, "Sent: a: turn 0 at beacon #0");
+
+        // 6. Classic mode never reports auto-ignored or auto-unmarked.
         let mut classic_state =
             GameState::new_empty(map, Rng::from_seed(7)).with_classic_mode(true);
         classic_state.airborne.push(make_plane(
@@ -5479,6 +5536,18 @@ mod tests {
             &mut classic_status,
         );
         assert_eq!(classic_status, "Sent: a: altitude 9000 feet");
+        assert_eq!(
+            classic_state.find_plane('a').unwrap().status,
+            PlaneStatus::Marked
+        );
+        submit(
+            "atx@b0",
+            &mut classic_state,
+            &mut classic_input,
+            &mut classic_cursor,
+            &mut classic_status,
+        );
+        assert_eq!(classic_status, "Sent: a: turn 180 at beacon #0");
         assert_eq!(
             classic_state.find_plane('a').unwrap().status,
             PlaneStatus::Marked
