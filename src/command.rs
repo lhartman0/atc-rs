@@ -102,6 +102,11 @@ impl CommandInput {
         self.current().plane
     }
 
+    /// Partially or fully parsed command currently in the input buffer, if any.
+    pub fn pending_command(&self) -> Option<&PlaneCommand> {
+        self.current().command.as_ref()
+    }
+
     fn current(&self) -> &Frame {
         self.stack.last().expect("stack never empty")
     }
@@ -573,5 +578,119 @@ mod tests {
         assert_eq!(ci.selected_plane(), Some('z'));
         ci.clear();
         assert_eq!(ci.selected_plane(), None);
+    }
+
+    #[test]
+    fn pending_command_tracks_turns_targets_delays_and_edits() {
+        let mut ci = CommandInput::new();
+        assert_eq!(ci.pending_command(), None);
+
+        // Plane + 't' has no concrete command yet.
+        assert!(ci.push_char('a'));
+        assert_eq!(ci.pending_command(), None);
+        assert!(ci.push_char('t'));
+        assert_eq!(ci.pending_command(), None);
+
+        // Relative turn: 'l' yields 1 step CCW; adding 'd' refines to 2 steps CCW; backspace reverts.
+        assert!(ci.push_char('l'));
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnRelative {
+                clockwise: false,
+                steps: 1,
+                at_beacon: None,
+            })
+        );
+        assert!(ci.push_char('d'));
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnRelative {
+                clockwise: false,
+                steps: 2,
+                at_beacon: None,
+            })
+        );
+        ci.backspace();
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnRelative {
+                clockwise: false,
+                steps: 1,
+                at_beacon: None,
+            })
+        );
+        ci.backspace();
+        assert_eq!(ci.pending_command(), None);
+
+        // Turn towards exit with delayed beacon and '?' help.
+        assert!(ci.push_char('t'));
+        assert_eq!(ci.pending_command(), None);
+        assert!(ci.push_char('e'));
+        assert_eq!(ci.pending_command(), None);
+        assert!(ci.push_char('2'));
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnTowards {
+                target: NavTarget::Exit(2),
+                at_beacon: None,
+            })
+        );
+        assert!(ci.push_char('?'));
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnTowards {
+                target: NavTarget::Exit(2),
+                at_beacon: None,
+            })
+        );
+        assert!(ci.push_char('@'));
+        assert!(ci.push_char('b'));
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnTowards {
+                target: NavTarget::Exit(2),
+                at_beacon: None,
+            })
+        );
+        assert!(ci.push_char('1'));
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnTowards {
+                target: NavTarget::Exit(2),
+                at_beacon: Some(1),
+            })
+        );
+
+        // Error preserves pending command for backspace editing; clear drops it.
+        ci.set_error("Beacon is not in flight path");
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnTowards {
+                target: NavTarget::Exit(2),
+                at_beacon: Some(1),
+            })
+        );
+        ci.backspace();
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnTowards {
+                target: NavTarget::Exit(2),
+                at_beacon: None,
+            })
+        );
+        ci.clear();
+        assert_eq!(ci.pending_command(), None);
+
+        // Circle with delayed beacon.
+        for ch in ['b', 'c', '@', 'b', '0'] {
+            assert!(ci.push_char(ch));
+        }
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at_beacon: Some(0),
+            })
+        );
     }
 }

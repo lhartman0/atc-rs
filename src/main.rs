@@ -8,11 +8,11 @@ use atc_rs::rng::Rng;
 use atc_rs::score::{
     current_username, data_dir, default_score_path, finish_game, format_score_table, load_scores,
 };
-use atc_rs::ui;
+use atc_rs::ui::{self, UiOptions};
 
 fn print_usage(prog: &str) {
     eprintln!(
-        "usage: {} [-u?lstpc] [-gf game] [-r seed]\n\
+        "usage: {} [-u?lstpcH] [-gf game] [-r seed]\n\
          \n\
          Options:\n\
          \x20 -u, -?, --help   Print this usage message and exit\n\
@@ -20,6 +20,7 @@ fn print_usage(prog: &str) {
          \x20 -s, -t           Print high-score table and exit\n\
          \x20 -p               Print data directory path and exit\n\
          \x20 -c, --classic    Use original BSD rules (no live beacons, auto-marking, or command highlighting)\n\
+         \x20 -H, --highlight  Highlight flight paths and typed turn targets in red\n\
          \x20 -g, -f <game>    Play the named game (or path to a custom map file)\n\
          \x20 -r <seed>        Set deterministic random seed",
         prog
@@ -33,6 +34,7 @@ struct CliOptions {
     show_scores: bool,
     print_path: bool,
     classic_mode: bool,
+    highlight_commands: bool,
     game: Option<String>,
     seed: Option<u64>,
 }
@@ -49,6 +51,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
         }
         if arg == "--classic" {
             opts.classic_mode = true;
+            continue;
+        }
+        if arg == "--highlight" {
+            opts.highlight_commands = true;
             continue;
         }
         if arg == "--version" {
@@ -68,6 +74,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
                 's' | 't' => opts.show_scores = true,
                 'p' => opts.print_path = true,
                 'c' => opts.classic_mode = true,
+                'H' => opts.highlight_commands = true,
                 'g' | 'f' => {
                     let rest: String = chars[i + 1..].iter().collect();
                     let val = if !rest.is_empty() {
@@ -155,8 +162,11 @@ fn main() {
 
     let game_name = map.name.clone();
     let state = GameState::new(map, rng).with_classic_mode(opts.classic_mode);
+    let ui_opts = UiOptions {
+        highlight_commands: opts.highlight_commands,
+    };
 
-    match ui::run_interactive(state) {
+    match ui::run_interactive_with_options(state, ui_opts) {
         Ok(res) => {
             let score_path = default_score_path();
             let mut stdout = io::stdout();
@@ -197,6 +207,7 @@ mod tests {
         assert!(!empty.show_scores);
         assert!(!empty.print_path);
         assert!(!empty.classic_mode);
+        assert!(!empty.highlight_commands);
         assert!(empty.game.is_none());
         assert!(empty.seed.is_none());
 
@@ -205,24 +216,35 @@ mod tests {
 
         let classic_short = parse(&["atc", "-c"]).unwrap();
         assert!(classic_short.classic_mode);
+        assert!(!classic_short.highlight_commands);
 
         let classic_long = parse(&["atc", "--classic"]).unwrap();
         assert!(classic_long.classic_mode);
 
-        let combined = parse(&["atc", "-u?lstpc"]).unwrap();
+        let highlight_short = parse(&["atc", "-H"]).unwrap();
+        assert!(highlight_short.highlight_commands);
+        assert!(!highlight_short.classic_mode);
+
+        let highlight_long = parse(&["atc", "--highlight"]).unwrap();
+        assert!(highlight_long.highlight_commands);
+
+        let combined = parse(&["atc", "-u?lstpcH"]).unwrap();
         assert!(combined.show_usage);
         assert!(combined.list_games);
         assert!(combined.show_scores);
         assert!(combined.print_path);
         assert!(combined.classic_mode);
+        assert!(combined.highlight_commands);
 
-        let sep = parse(&["atc", "-c", "-g", "easy", "-r", "42"]).unwrap();
+        let sep = parse(&["atc", "-c", "-H", "-g", "easy", "-r", "42"]).unwrap();
         assert!(sep.classic_mode);
+        assert!(sep.highlight_commands);
         assert_eq!(sep.game.as_deref(), Some("easy"));
         assert_eq!(sep.seed, Some(42));
 
-        let inline = parse(&["atc", "-cfcustom.atc", "-r99"]).unwrap();
+        let inline = parse(&["atc", "-cHfcustom.atc", "-r99"]).unwrap();
         assert!(inline.classic_mode);
+        assert!(inline.highlight_commands);
         assert_eq!(inline.game.as_deref(), Some("custom.atc"));
         assert_eq!(inline.seed, Some(99));
     }

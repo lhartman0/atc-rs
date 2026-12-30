@@ -16,7 +16,8 @@ A faithful Rust port of the classic BSD Games **Air Traffic Controller (`atc`)**
 - **Earned live beacons**: Earn beacon credits on an exponential curve (`3, 9, 21, 45, ...` safe planes), then press `*` or `Tab` to place new beacons live on the radar with arrow/`hjkl` keys or mouse click (up to 10 total beacons `*0`–`*9`). High scores from runs with placed beacons are tagged (e.g., `default+2b`).
 - **Auto-marking on new flight commands**: In default mode, unmarked and ignored planes automatically re-mark when given a non-delayed altitude or turn command that changes their flight plan (delayed `@bN` commands and circling do not auto-mark).
 - **Active-command plane highlighting**: In default mode, typing a plane letter highlights the targeted plane on the radar (yellow background, elevated above overlapping planes) and in the info pane (bold yellow, including ground planes) until the command is submitted or cleared. Pass `-c` (`--classic`) to disable earned live beacons, command auto-marking, and active-command plane highlighting and play with original BSD rules.
-- **Classic CLI options** (`-u`/`-?`, `-l`, `-s`/`-t`, `-p`, `-c`/`--classic`, `-g`/`-f <game>`, `-r <seed>`) and high-score tracking.
+- **Opt-in flight-path & target highlighting (`-H` / `--highlight`)**: Off by default. When enabled, typing a plane letter highlights its existing destination, current/planned heading ray, and any queued delayed beacon/turn in dark red; typing a turn direction (`t<dir>`, `tl`/`tr`/`tL`/`tR`, `tt[abe*]<n>`) or delayed beacon (`@b<n>`) highlights the new projected direction ray and typed target(s) in bright red behind planes, beacons, and airports.
+- **Classic CLI options** (`-u`/`-?`, `-l`, `-s`/`-t`, `-p`, `-c`/`--classic`, `-H`/`--highlight`, `-g`/`-f <game>`, `-r <seed>`) and high-score tracking.
 
 ## Quick Start
 
@@ -26,6 +27,9 @@ cargo run -- -l
 
 # Play the default airspace
 cargo run
+
+# Play with opt-in red/dark-red flight-path and turn-target highlighting
+cargo run -- -H
 
 # Play with original BSD rules (disables earned live beacons, auto-marking, and command highlighting)
 cargo run -- -c
