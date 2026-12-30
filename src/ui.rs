@@ -1207,6 +1207,12 @@ fn handle_key<W: Write>(
         KeyCode::Backspace => {
             input.backspace();
         }
+        KeyCode::Char('.') if !key.modifiers.contains(KeyModifiers::ALT) => {
+            input.error_message = None;
+            input.help_hint = None;
+            step_with_notifications(state, last_status);
+            *last_tick = Instant::now();
+        }
         KeyCode::Enter => match input.submit() {
             SubmitOutcome::FastForward => {
                 step_with_notifications(state, last_status);
@@ -1690,9 +1696,14 @@ fn draw_screen_with_size<W: Write>(
                     .saturating_sub(last_tick.elapsed())
                     .as_secs_f32()
                     .ceil() as u64;
+                let tick_hint = if input.is_empty() {
+                    "./Enter tick"
+                } else {
+                    ". tick"
+                };
                 let bar = format!(
-                    "{} | Next: {}s | ? help | Enter tick",
-                    last_status, secs_left
+                    "{} | Next: {}s | ? help | {}",
+                    last_status, secs_left, tick_hint
                 );
                 queue!(
                     out,
@@ -5035,5 +5046,298 @@ mod tests {
         assert_eq!(mid_grid[6][7].chars, ['o', ' ']);
         assert_eq!(mid_grid[6][6].chars, ['o', ' ']);
         assert_eq!(mid_grid[5][6].style, CellStyle::Touchdown);
+    }
+
+    #[test]
+    fn period_advances_time_while_entering_command_and_on_empty_prompt() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(7));
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(8, 7),
+            5,
+            40,
+            Destination::Exit(0),
+            Destination::Exit(2),
+            false,
+        ));
+
+        let mut input = CommandInput::new();
+        let mut cursor = BeaconCursor::new(&state.map);
+        let mut confirm_quit = false;
+        let mut last_status = String::from("init");
+        let stale_tick = Instant::now() - Duration::from_secs(10);
+        let mut last_tick = stale_tick;
+        let mut buf: Vec<u8> = Vec::new();
+
+        // 1. Empty prompt: '.' advances clock and resets last_tick.
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert_eq!(state.clock, 1);
+        assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(9, 7));
+        assert!(last_tick > stale_tick);
+        assert!(input.is_empty());
+
+        // 2. Partial command ('a: turn '): '.' advances time while preserving the buffer.
+        for ch in ['a', 't'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap();
+        }
+        assert_eq!(input.display_text(), "a: turn ");
+        handle_key(
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.help_hint.is_some());
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(state.clock, 2);
+        assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(10, 7));
+        assert_eq!(input.display_text(), "a: turn ");
+        assert_eq!(input.selected_plane(), Some('a'));
+        assert!(input.help_hint.is_none());
+
+        // 3. Complete staged command ('a: turn 180 '): '.' advances time, live-updates -H preview,
+        //    and clears stale errors so Enter executes against the plane's new position.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: turn 180 ");
+        let opts_on = UiOptions {
+            highlight_commands: true,
+        };
+        let prev_before = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(prev_before.active_ray.unwrap().origin, Coord::new(10, 7));
+
+        input.set_error("stale error");
+        // Shift + '.' (e.g. AZERTY layouts) also advances time and clears stale error.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::SHIFT),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(state.clock, 3);
+        assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(11, 7));
+        assert_eq!(input.display_text(), "a: turn 180 ");
+        assert!(input.error_message.is_none());
+
+        let prev_after = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(prev_after.active_ray.unwrap().origin, Coord::new(11, 7));
+
+        // Pressing Enter now executes the staged command rather than clearing the buffer.
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.is_empty());
+        assert_eq!(
+            state.find_plane('a').unwrap().heading_cmd,
+            HeadingCommand::TurnTo(Direction::SOUTH)
+        );
+        assert_eq!(last_status, "Sent: a: turn 180 ");
+
+        // 4. Works in classic mode (-c) as well.
+        state.classic_mode = true;
+        input = CommandInput::new().with_classic_mode(true);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(state.clock, 4);
+        assert_eq!(input.display_text(), "a: ");
+    }
+
+    #[test]
+    fn period_respects_modifiers_quit_prompt_and_beacon_mode() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(7));
+        state.beacon_credits = 1;
+        let mut input = CommandInput::new();
+        let mut cursor = BeaconCursor::new(&state.map);
+        let mut confirm_quit = false;
+        let mut last_status = String::from("init");
+        let mut last_tick = Instant::now();
+        let mut buf: Vec<u8> = Vec::new();
+
+        // Alt+. and Ctrl+. do not advance time.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(state.clock, 0);
+
+        // During quit confirmation, '.' cancels the prompt without advancing time.
+        confirm_quit = true;
+        assert!(!handle_key(
+            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap());
+        assert!(!confirm_quit);
+        assert_eq!(state.clock, 0);
+
+        // During beacon-placement mode, '.' does not advance time.
+        cursor.activate(&mut buf).unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+        assert_eq!(state.clock, 0);
+    }
+
+    #[test]
+    fn status_bar_shows_contextual_tick_hint() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let state = GameState::new_empty(map, Rng::from_seed(7));
+        let mut input = CommandInput::new();
+        let cursor = BeaconCursor::new(&state.map);
+        let tick_interval = Duration::from_secs(5);
+        let last_tick = Instant::now();
+
+        let mut empty_out = Vec::new();
+        draw_screen_with_size(
+            &mut empty_out,
+            100,
+            30,
+            &state,
+            &input,
+            cursor,
+            false,
+            "ok",
+            tick_interval,
+            last_tick,
+            UiOptions::default(),
+        )
+        .unwrap();
+        let empty_str = String::from_utf8(empty_out).unwrap();
+        assert!(empty_str.contains("./Enter tick"));
+
+        input.push_char('a');
+        let mut typing_out = Vec::new();
+        draw_screen_with_size(
+            &mut typing_out,
+            100,
+            30,
+            &state,
+            &input,
+            cursor,
+            false,
+            "ok",
+            tick_interval,
+            last_tick,
+            UiOptions::default(),
+        )
+        .unwrap();
+        let typing_str = String::from_utf8(typing_out).unwrap();
+        assert!(typing_str.contains("| . tick"));
+        assert!(!typing_str.contains("./Enter tick"));
     }
 }

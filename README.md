@@ -12,7 +12,7 @@ A faithful Rust port of the classic BSD Games **Air Traffic Controller (`atc`)**
   - Max 90° turn rate per movement, 1000 ft altitude step per movement, fuel tracking with low-fuel `*` alerts, 3D collision detection, airport takeoffs & directional landings, and 9000 ft exit clearances.
 - **Classic interactive single-key command completion**:
   - Supports all immediate (`a`, `ac`/`a+`, `ad`/`a-`, `m`, `i`, `u`) and delayable (`c`, `cl`, `cr`, `t<dir>`, `tl`/`t-`, `tr`/`t+`, `tL`, `tR`, `tt[abe*]`) commands plus delayed commands at beacons (`abN` / `@bN`) and, outside `-c` classic mode, airports (`aaN` / `@aN`).
-  - Live `?` context-sensitive help, token-level `Backspace`, empty `Enter` fast-forward, and `Ctrl-L` redraw.
+  - Live `?` context-sensitive help, token-level `Backspace`, empty `Enter` / mid-command `.` fast-forward, and `Ctrl-L` redraw.
 - **Earned live beacons**: Earn beacon credits on an exponential curve (`3, 9, 21, 45, ...` safe planes), then press `*` or `Tab` to place new beacons live on the radar with arrow/`hjkl` keys or mouse click (up to 10 total beacons `*0`–`*9`). High scores from runs with placed beacons are tagged (e.g., `default+2b`).
 - **Auto-marking on new flight commands**: In default mode, unmarked and ignored planes automatically re-mark when given a non-delayed altitude, turn, or circle command that changes their flight plan (delayed `@bN`/`@aN` commands do not auto-mark).
 - **Active-command plane highlighting**: In default mode, typing a plane letter highlights the targeted plane on the radar (yellow background, elevated above overlapping planes) and in the info pane (bold yellow, including ground planes) until the command is submitted or cleared. Pass `-c` (`--classic`) to disable earned live beacons, delayed airport commands, command auto-marking, and active-command plane highlighting and play with original BSD rules.
@@ -60,5 +60,6 @@ All commands begin with a plane letter (`a`–`z`, case-insensitive).
 | `m` / `i` / `u` | Mark / Ignore / Unmark plane (auto-marks on new altitude/turn/circle unless `-c`) |
 | `*` / `Tab` (empty) | Enter live beacon-placement mode (arrows/`hjkl`/click, `Enter` place, `Esc` cancel) |
 | `?` | Show valid next keys |
+| `.` | Advance clock by one tick (works both while entering a command and on an empty prompt) |
 | `Enter` (empty) | Advance clock immediately (fast-forward) |
 | `Ctrl-L` / `Ctrl-C` | Redraw screen / Quit (`y/n` confirmation) |
