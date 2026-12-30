@@ -297,6 +297,7 @@ pub struct GameState {
     pub clock: u32,
     pub safe_planes: u32,
     pub classic_mode: bool,
+    pub auto_ignore: bool,
     pub beacon_credits: usize,
     pub beacons_earned: u32,
     pub beacons_added: usize,
@@ -315,6 +316,7 @@ impl GameState {
             clock: 0,
             safe_planes: 0,
             classic_mode: false,
+            auto_ignore: false,
             beacon_credits: 0,
             beacons_earned: 0,
             beacons_added: 0,
@@ -338,6 +340,7 @@ impl GameState {
             clock: 0,
             safe_planes: 0,
             classic_mode: false,
+            auto_ignore: false,
             beacon_credits: 0,
             beacons_earned: 0,
             beacons_added: 0,
@@ -354,6 +357,18 @@ impl GameState {
     pub fn with_classic_mode(mut self, classic: bool) -> Self {
         self.classic_mode = classic;
         self
+    }
+
+    /// Enable or disable opt-in auto-ignoring on safe exit/landing courses and auto-unmarking on
+    /// off-course delayed commands (`-i` / `--auto-ignore`). Always inactive in `--classic` mode.
+    pub fn with_auto_ignore(mut self, enabled: bool) -> Self {
+        self.auto_ignore = enabled;
+        self
+    }
+
+    /// Returns `true` when opt-in auto-ignore/auto-unmark is active (`-i` without `-c`).
+    pub const fn auto_ignore_enabled(&self) -> bool {
+        self.auto_ignore && !self.classic_mode
     }
 
     pub fn is_over(&self) -> bool {
@@ -850,15 +865,17 @@ impl GameState {
     /// Apply a validated command to the specified plane.
     ///
     /// Outside `--classic` mode:
-    /// - When a flight-plan-changing command (immediate or delayed, including ground takeoff
-    ///   clearance) puts the plane on a deterministic safe course to land or exit at the required
-    ///   altitude with sufficient fuel, the plane is automatically set to `PlaneStatus::Ignored`.
-    /// - When a delayed `@bN`/`@aN` command does not result in a safe exit or landing, a `Marked`
-    ///   or previously safe plane is automatically set to `PlaneStatus::Unmarked` so it stays
-    ///   dimmed until the delayed command triggers and re-marks it (explicitly `Ignored` off-course
-    ///   planes remain `Ignored`).
-    /// - Otherwise, non-delayed altitude, turn, or circle changes automatically re-mark `Unmarked`
-    ///   and `Ignored` planes. Explicit `Mark`/`Unmark`/`Ignore` commands are always honored as-is.
+    /// - Non-delayed altitude, turn, or circle changes automatically re-mark `Unmarked` and
+    ///   `Ignored` planes.
+    /// - When opt-in `--auto-ignore` (`-i`) is also enabled (`auto_ignore_enabled()`):
+    ///   - Any flight-plan-changing command (immediate or delayed, including ground takeoff
+    ///     clearance) that puts the plane on a deterministic safe course to land or exit at the
+    ///     required altitude with sufficient fuel automatically sets `PlaneStatus::Ignored`.
+    ///   - A delayed `@bN`/`@aN` command that does not result in a safe exit or landing
+    ///     automatically sets a `Marked` or previously safe plane to `PlaneStatus::Unmarked` so it
+    ///     stays dimmed until the delayed command triggers and re-marks it (explicitly `Ignored`
+    ///     off-course planes remain `Ignored`).
+    /// - Explicit `Mark`/`Unmark`/`Ignore` commands are always honored as-is.
     pub fn apply_command(
         &mut self,
         plane_letter: char,
@@ -871,7 +888,8 @@ impl GameState {
             )));
         };
 
-        let auto_status = !self.classic_mode;
+        let auto_mark = !self.classic_mode;
+        let auto_ignore = self.auto_ignore_enabled();
 
         // Classic BSD `input.c` checks `p.altitude == 0` so a prop launched on an odd tick
         // (holding in `airborne` at altitude 0 until the next even tick) cannot turn, circle,
@@ -898,7 +916,7 @@ impl GameState {
             };
             let changed = new_target != plane_snapshot.target_altitude;
             self.find_plane_mut(plane_letter).unwrap().target_altitude = new_target;
-            if auto_status && changed {
+            if auto_ignore && changed {
                 let safe = {
                     let p = self.find_plane(plane_letter).unwrap();
                     self.is_plane_on_safe_course(p)
@@ -984,7 +1002,7 @@ impl GameState {
             _ => None,
         };
 
-        let was_safe = if auto_status && delay_pos.is_some() {
+        let was_safe = if auto_ignore && delay_pos.is_some() {
             self.is_plane_on_safe_course(&plane_snapshot)
         } else {
             false
@@ -1086,10 +1104,10 @@ impl GameState {
             }
         };
 
-        if auto_status {
-            match status_update {
-                StatusUpdate::None => {}
-                StatusUpdate::ImmediateChanged => {
+        match status_update {
+            StatusUpdate::None => {}
+            StatusUpdate::ImmediateChanged => {
+                if auto_ignore {
                     let safe = {
                         let p = self.find_plane(plane_letter).unwrap();
                         self.is_plane_on_safe_course(p)
@@ -1099,8 +1117,12 @@ impl GameState {
                     } else {
                         PlaneStatus::Marked
                     };
+                } else if auto_mark {
+                    self.find_plane_mut(plane_letter).unwrap().status = PlaneStatus::Marked;
                 }
-                StatusUpdate::DelayedChanged { was_safe } => {
+            }
+            StatusUpdate::DelayedChanged { was_safe } => {
+                if auto_ignore {
                     let now_safe = {
                         let p = self.find_plane(plane_letter).unwrap();
                         self.is_plane_on_safe_course(p)

@@ -1221,15 +1221,20 @@ fn handle_key<W: Write>(
             SubmitOutcome::Cleared => {}
             SubmitOutcome::Command { plane, command } => {
                 let text = input.display_text();
+                let track_auto_status = state.auto_ignore_enabled();
                 let is_explicit_ignore = matches!(command, PlaneCommand::Ignore);
                 let is_explicit_unmark = matches!(command, PlaneCommand::Unmark);
-                let (prev_status, was_safe) = state
-                    .find_plane(plane)
-                    .map(|p| (Some(p.status), state.is_plane_on_safe_course(p)))
-                    .unwrap_or((None, false));
+                let (prev_status, was_safe) = if track_auto_status {
+                    state
+                        .find_plane(plane)
+                        .map(|p| (Some(p.status), state.is_plane_on_safe_course(p)))
+                        .unwrap_or((None, false))
+                } else {
+                    (None, false)
+                };
                 match state.apply_command(plane, command) {
                     Ok(()) => {
-                        let status_tag = if state.classic_mode {
+                        let status_tag = if !track_auto_status {
                             None
                         } else if let Some(p) = state.find_plane(plane) {
                             if !is_explicit_ignore
@@ -2051,10 +2056,10 @@ mod tests {
             &mut buf,
         )
         .unwrap();
-        assert!(last_status.contains("Sent (auto-ignored):"));
+        assert!(last_status.contains("Sent:"));
         assert!(input.is_empty());
         assert_eq!(state.find_plane('a').unwrap().target_altitude, 9);
-        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Ignored);
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
 
         // Submit command for nonexistent plane 'z' -> sets error on input.
         for ch in ['z', 'm'] {
@@ -5408,7 +5413,49 @@ mod tests {
         };
 
         let map = load_builtin_map("default").unwrap().unwrap();
-        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(7));
+
+        // 0. Default mode (without -i) never auto-ignores, auto-unmarks, or shows tags.
+        let mut default_state = GameState::new_empty(map.clone(), Rng::from_seed(7));
+        default_state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(10, 7),
+            7,
+            40,
+            Destination::Exit(0),
+            Destination::Exit(2),
+            false,
+        ));
+        let mut default_input = CommandInput::new();
+        let mut default_cursor = BeaconCursor::new(&default_state.map);
+        let mut default_status = String::new();
+        submit(
+            "aa9",
+            &mut default_state,
+            &mut default_input,
+            &mut default_cursor,
+            &mut default_status,
+        );
+        assert_eq!(default_status, "Sent: a: altitude 9000 feet");
+        assert_eq!(
+            default_state.find_plane('a').unwrap().status,
+            PlaneStatus::Marked
+        );
+        submit(
+            "atx@b0",
+            &mut default_state,
+            &mut default_input,
+            &mut default_cursor,
+            &mut default_status,
+        );
+        assert_eq!(default_status, "Sent: a: turn 180 at beacon #0");
+        assert_eq!(
+            default_state.find_plane('a').unwrap().status,
+            PlaneStatus::Marked
+        );
+
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(7)).with_auto_ignore(true);
         // Plane 'a' heading EAST at (10, 7), alt 7 -> straight toward Exit 2 at (29, 7).
         state.airborne.push(make_plane(
             0,
@@ -5511,9 +5558,11 @@ mod tests {
         );
         assert_eq!(last_status, "Sent: a: turn 0 at beacon #0");
 
-        // 6. Classic mode never reports auto-ignored or auto-unmarked.
-        let mut classic_state =
-            GameState::new_empty(map, Rng::from_seed(7)).with_classic_mode(true);
+        // 6. Classic mode overrides -i and never reports auto-ignored or auto-unmarked.
+        let mut classic_state = GameState::new_empty(map, Rng::from_seed(7))
+            .with_auto_ignore(true)
+            .with_classic_mode(true);
+        assert!(!classic_state.auto_ignore_enabled());
         classic_state.airborne.push(make_plane(
             0,
             PlaneKind::Jet,

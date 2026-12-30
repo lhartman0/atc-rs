@@ -1074,6 +1074,7 @@ fn cli_binary_non_interactive_flags_and_errors() {
     let help_err = String::from_utf8_lossy(&help.stderr);
     assert!(help_err.contains("usage:"));
     assert!(help_err.contains("-c, --classic"));
+    assert!(help_err.contains("-i, --auto-ignore"));
 
     let version = Command::new(bin).arg("--version").output().unwrap();
     assert!(version.status.success());
@@ -3190,13 +3191,13 @@ fn delayed_airport_circle_enters_runway_aligned_holding_pattern_from_all_directi
 }
 
 #[test]
-fn default_mode_auto_ignores_planes_on_safe_exit_course() {
+fn auto_ignore_flag_auto_ignores_planes_on_safe_exit_course() {
     let map = load_builtin_map("default").unwrap().unwrap();
     // Default map: Exit 0 is at (12, 0), Exit 2 is at (29, 7).
 
     // 1. Climbing to exit altitude 9 with enough distance auto-ignores (Jet and Prop).
     for (kind, ticks_to_exit) in [(PlaneKind::Jet, 3), (PlaneKind::Prop, 6)] {
-        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
         state.airborne.push(make_plane(
             0,
             kind,
@@ -3220,7 +3221,7 @@ fn default_mode_auto_ignores_planes_on_safe_exit_course() {
     }
 
     // 2. Climbing to 9 too close to exit (arrives at alt 8 -> WrongExitAltitude) stays Marked.
-    let mut too_close = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    let mut too_close = GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
     too_close.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3240,7 +3241,7 @@ fn default_mode_auto_ignores_planes_on_safe_exit_course() {
     assert!(!too_close.is_plane_on_safe_course(too_close.find_plane('a').unwrap()));
 
     // 3. Single-step 90° turn onto destination exit at altitude 9 auto-ignores.
-    let mut turn_90 = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    let mut turn_90 = GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
     turn_90.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3266,7 +3267,8 @@ fn default_mode_auto_ignores_planes_on_safe_exit_course() {
 
     // 4. Multi-step 180° turn (SOUTH -> WEST -> NORTH) accounts for intermediate cell shift:
     //    from (13, 5) heading SOUTH, TurnTo(NORTH) steps WEST to (12, 5), then NORTH into E0 (12, 0).
-    let mut turn_180_hit = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    let mut turn_180_hit =
+        GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
     turn_180_hit.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3296,7 +3298,8 @@ fn default_mode_auto_ignores_planes_on_safe_exit_course() {
     assert_eq!(turn_180_hit.safe_planes, 1);
 
     //    from (12, 5) heading SOUTH, TurnTo(NORTH) shifts WEST to (11, 5) and misses E0 -> stays Marked.
-    let mut turn_180_miss = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    let mut turn_180_miss =
+        GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
     turn_180_miss.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3321,7 +3324,7 @@ fn default_mode_auto_ignores_planes_on_safe_exit_course() {
     );
 
     // 5. Heading straight to the wrong exit at altitude 9 stays Marked.
-    let mut wrong_exit = GameState::new_empty(map, Rng::from_seed(1));
+    let mut wrong_exit = GameState::new_empty(map, Rng::from_seed(1)).with_auto_ignore(true);
     wrong_exit.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3341,12 +3344,12 @@ fn default_mode_auto_ignores_planes_on_safe_exit_course() {
 }
 
 #[test]
-fn default_mode_auto_ignores_planes_on_safe_landing_and_holding_course() {
+fn auto_ignore_flag_auto_ignores_planes_on_safe_landing_and_holding_course() {
     let map = load_builtin_map("default").unwrap().unwrap();
     // Default map: Airport 0 is at (20, 15) facing NORTH.
 
     // 1. Exact descent to destination airport on runway heading auto-ignores and lands safely.
-    let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
     state.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3393,7 +3396,7 @@ fn default_mode_auto_ignores_planes_on_safe_landing_and_holding_course() {
             Destination::Airport(1),
         ),
     ] {
-        let mut s = GameState::new_empty(map.clone(), Rng::from_seed(1));
+        let mut s = GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
         s.airborne
             .push(make_plane(0, PlaneKind::Jet, pos, dir, alt, dest, false));
         s.apply_command('a', PlaneCommand::SetAltitude(0)).unwrap();
@@ -3406,7 +3409,7 @@ fn default_mode_auto_ignores_planes_on_safe_landing_and_holding_course() {
     //    tick 1 -> triggers P1=(19,15), SOUTH to (19,16) alt 2
     //    tick 2 -> EAST to (20,16) alt 1
     //    tick 3 -> NORTH to (20,15) (Airport 0 on runway heading) alt 0 -> safe landing!
-    let mut hold = GameState::new_empty(map, Rng::from_seed(1));
+    let mut hold = GameState::new_empty(map, Rng::from_seed(1)).with_auto_ignore(true);
     hold.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3441,13 +3444,13 @@ fn default_mode_auto_ignores_planes_on_safe_landing_and_holding_course() {
 }
 
 #[test]
-fn default_mode_auto_ignores_delayed_safe_courses_and_unmarks_off_course_delays() {
+fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_delays() {
     let map = load_builtin_map("default").unwrap().unwrap();
     // Beacon 0 is at (12, 7); Exit 0 is at (12, 0); Exit 2 is at (29, 7).
 
     // 1. Queuing a delayed turn @b0 that sends a plane straight into E2 at alt 9 auto-ignores
     //    and keeps it Ignored across the beacon trigger until exit.
-    let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
     state.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3500,7 +3503,8 @@ fn default_mode_auto_ignores_delayed_safe_courses_and_unmarks_off_course_delays(
 
     // 2. Queuing a delayed command on a Marked plane that does not safely land/exit auto-unmarks
     //    it, and executing the delayed command at Beacon 0 re-marks it automatically.
-    let mut off_course = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    let mut off_course =
+        GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
     off_course.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3537,7 +3541,7 @@ fn default_mode_auto_ignores_delayed_safe_courses_and_unmarks_off_course_delays(
 
     // 3. Diverting a previously safe auto-ignored plane off course with a delayed command sets it
     //    to Unmarked so it stays dimmed until Beacon 0 and re-marks when the diversion executes.
-    let mut divert = GameState::new_empty(map, Rng::from_seed(1));
+    let mut divert = GameState::new_empty(map, Rng::from_seed(1)).with_auto_ignore(true);
     divert.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3573,13 +3577,13 @@ fn default_mode_auto_ignores_delayed_safe_courses_and_unmarks_off_course_delays(
 }
 
 #[test]
-fn default_mode_auto_ignore_respects_fuel_ground_takeoff_and_manual_override() {
+fn auto_ignore_flag_respects_fuel_ground_takeoff_and_manual_override() {
     let map = load_builtin_map("default").unwrap().unwrap();
 
     // 1. Fuel boundary: 3 moves from (12, 3) to E0 (12, 0).
     //    fuel == 3 succeeds -> auto-ignores; fuel == 2 runs out of fuel -> stays Marked.
     for (fuel, expected_status) in [(3, PlaneStatus::Ignored), (2, PlaneStatus::Marked)] {
-        let mut s = GameState::new_empty(map.clone(), Rng::from_seed(1));
+        let mut s = GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
         let mut p = make_plane(
             0,
             PlaneKind::Jet,
@@ -3597,7 +3601,7 @@ fn default_mode_auto_ignore_respects_fuel_ground_takeoff_and_manual_override() {
 
     // 2. Manual Mark override stays Marked across subsequent ticks and no-op commands,
     //    while immediate off-course commands re-mark an auto-ignored plane.
-    let mut manual = GameState::new_empty(map, Rng::from_seed(1));
+    let mut manual = GameState::new_empty(map, Rng::from_seed(1)).with_auto_ignore(true);
     manual.airborne.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3659,7 +3663,7 @@ fn default_mode_auto_ignore_respects_fuel_ground_takeoff_and_manual_override() {
         "update = 5; newplane = 5; width = 20; height = 20; exit: (10 0 x) (19 10 a); airport: (10 15 w);",
     )
     .unwrap();
-    let mut takeoff = GameState::new_empty(runway_map, Rng::from_seed(1));
+    let mut takeoff = GameState::new_empty(runway_map, Rng::from_seed(1)).with_auto_ignore(true);
     takeoff.ground.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3708,7 +3712,8 @@ fn default_mode_auto_ignore_respects_fuel_ground_takeoff_and_manual_override() {
         "update = 5; newplane = 5; width = 20; height = 20; exit: (10 0 x) (19 10 a); airport: (10 5 w);",
     )
     .unwrap();
-    let mut short_takeoff = GameState::new_empty(short_runway_map, Rng::from_seed(1));
+    let mut short_takeoff =
+        GameState::new_empty(short_runway_map, Rng::from_seed(1)).with_auto_ignore(true);
     short_takeoff.ground.push(make_plane(
         0,
         PlaneKind::Jet,
@@ -3728,109 +3733,133 @@ fn default_mode_auto_ignore_respects_fuel_ground_takeoff_and_manual_override() {
 }
 
 #[test]
-fn classic_mode_disables_auto_ignore_on_safe_exit_landing_delayed_and_takeoff() {
+fn auto_ignore_is_off_by_default_and_disabled_when_combined_with_classic_mode() {
     let map = load_builtin_map("default").unwrap().unwrap();
-
-    // 1. Safe exit climb stays Marked in classic mode.
-    let mut exit_state =
-        GameState::new_empty(map.clone(), Rng::from_seed(1)).with_classic_mode(true);
-    exit_state.airborne.push(make_plane(
-        0,
-        PlaneKind::Jet,
-        Coord::new(12, 3),
-        Direction::NORTH,
-        7,
-        Destination::Exit(0),
-        false,
-    ));
-    exit_state
-        .apply_command('a', PlaneCommand::SetAltitude(9))
-        .unwrap();
-    assert_eq!(
-        exit_state.find_plane('a').unwrap().status,
-        PlaneStatus::Marked
-    );
-
-    // 2. Safe landing descent stays Marked in classic mode.
-    let mut land_state =
-        GameState::new_empty(map.clone(), Rng::from_seed(1)).with_classic_mode(true);
-    land_state.airborne.push(make_plane(
-        0,
-        PlaneKind::Jet,
-        Coord::new(20, 19),
-        Direction::NORTH,
-        4,
-        Destination::Airport(0),
-        false,
-    ));
-    land_state
-        .apply_command('a', PlaneCommand::SetAltitude(0))
-        .unwrap();
-    assert_eq!(
-        land_state.find_plane('a').unwrap().status,
-        PlaneStatus::Marked
-    );
-
-    // 3. Delayed beacon turn onto safe exit stays Marked in classic mode.
-    let mut delay_state = GameState::new_empty(map, Rng::from_seed(1)).with_classic_mode(true);
-    delay_state.airborne.push(make_plane(
-        0,
-        PlaneKind::Jet,
-        Coord::new(12, 10),
-        Direction::NORTH,
-        9,
-        Destination::Exit(2),
-        false,
-    ));
-    delay_state
-        .apply_command(
-            'a',
-            PlaneCommand::TurnTo {
-                dir: Direction::EAST,
-                at: Some(DelayLocation::Beacon(0)),
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        delay_state.find_plane('a').unwrap().status,
-        PlaneStatus::Marked
-    );
-    delay_state
-        .apply_command(
-            'a',
-            PlaneCommand::TurnTo {
-                dir: Direction::WEST,
-                at: Some(DelayLocation::Beacon(0)),
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        delay_state.find_plane('a').unwrap().status,
-        PlaneStatus::Marked
-    );
-
-    // 4. Safe ground takeoff stays Marked in classic mode.
     let runway_map = parse_map(
-        "classic_runway_exit",
+        "disabled_runway_exit",
         "update = 5; newplane = 5; width = 20; height = 20; exit: (10 0 x) (19 10 a); airport: (10 15 w);",
     )
     .unwrap();
-    let mut takeoff_state =
-        GameState::new_empty(runway_map, Rng::from_seed(1)).with_classic_mode(true);
-    takeoff_state.ground.push(make_plane(
-        0,
-        PlaneKind::Jet,
-        Coord::new(10, 15),
-        Direction::NORTH,
-        0,
-        Destination::Exit(0),
-        true,
-    ));
-    takeoff_state
-        .apply_command('a', PlaneCommand::SetAltitude(9))
-        .unwrap();
-    assert_eq!(
-        takeoff_state.find_plane('a').unwrap().status,
-        PlaneStatus::Marked
-    );
+
+    // Verify all three inactive configurations:
+    // - default mode without -i (`auto_ignore = false`)
+    // - `-i` overridden by `-c` (`with_auto_ignore(true).with_classic_mode(true)`)
+    // - `-c` overridden order (`with_classic_mode(true).with_auto_ignore(true)`)
+    let modes: [(&str, bool, bool); 3] = [
+        ("default (no -i)", false, false),
+        ("-i + -c", true, true),
+        ("-c + -i", true, true),
+    ];
+
+    for (idx, (label, auto_ignore, classic)) in modes.into_iter().enumerate() {
+        let build = |m: atc_rs::map::AirspaceMap| {
+            let s = GameState::new_empty(m, Rng::from_seed(1));
+            if idx == 2 {
+                s.with_classic_mode(classic).with_auto_ignore(auto_ignore)
+            } else {
+                s.with_auto_ignore(auto_ignore).with_classic_mode(classic)
+            }
+        };
+
+        // 1. Safe exit climb stays Marked.
+        let mut exit_state = build(map.clone());
+        assert!(!exit_state.auto_ignore_enabled(), "{label}");
+        exit_state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            Coord::new(12, 3),
+            Direction::NORTH,
+            7,
+            Destination::Exit(0),
+            false,
+        ));
+        exit_state
+            .apply_command('a', PlaneCommand::SetAltitude(9))
+            .unwrap();
+        assert_eq!(
+            exit_state.find_plane('a').unwrap().status,
+            PlaneStatus::Marked,
+            "{label}"
+        );
+
+        // 2. Safe landing descent stays Marked.
+        let mut land_state = build(map.clone());
+        land_state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            Coord::new(20, 19),
+            Direction::NORTH,
+            4,
+            Destination::Airport(0),
+            false,
+        ));
+        land_state
+            .apply_command('a', PlaneCommand::SetAltitude(0))
+            .unwrap();
+        assert_eq!(
+            land_state.find_plane('a').unwrap().status,
+            PlaneStatus::Marked,
+            "{label}"
+        );
+
+        // 3. Delayed beacon turns (both safe and off-course) stay Marked.
+        let mut delay_state = build(map.clone());
+        delay_state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            Coord::new(12, 10),
+            Direction::NORTH,
+            9,
+            Destination::Exit(2),
+            false,
+        ));
+        delay_state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::EAST,
+                    at: Some(DelayLocation::Beacon(0)),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            delay_state.find_plane('a').unwrap().status,
+            PlaneStatus::Marked,
+            "{label}"
+        );
+        delay_state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::WEST,
+                    at: Some(DelayLocation::Beacon(0)),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            delay_state.find_plane('a').unwrap().status,
+            PlaneStatus::Marked,
+            "{label}"
+        );
+
+        // 4. Safe ground takeoff stays Marked.
+        let mut takeoff_state = build(runway_map.clone());
+        takeoff_state.ground.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            Coord::new(10, 15),
+            Direction::NORTH,
+            0,
+            Destination::Exit(0),
+            true,
+        ));
+        takeoff_state
+            .apply_command('a', PlaneCommand::SetAltitude(9))
+            .unwrap();
+        assert_eq!(
+            takeoff_state.find_plane('a').unwrap().status,
+            PlaneStatus::Marked,
+            "{label}"
+        );
+    }
 }

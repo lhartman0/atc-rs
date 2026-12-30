@@ -14,10 +14,11 @@ A faithful Rust port of the classic BSD Games **Air Traffic Controller (`atc`)**
   - Supports all immediate (`a`, `ac`/`a+`, `ad`/`a-`, `m`, `i`, `u`) and delayable (`c`, `cl`, `cr`, `t<dir>`, `tl`/`t-`, `tr`/`t+`, `tL`, `tR`, `tt[abe*]`) commands plus delayed commands at beacons (`abN` / `@bN`) and, outside `-c` classic mode, airports (`aaN` / `@aN`).
   - Live `?` context-sensitive help, token-level `Backspace`, empty `Enter` / mid-command `.` fast-forward, and `Ctrl-L` redraw.
 - **Earned live beacons**: Earn beacon credits on an exponential curve (`3, 9, 21, 45, ...` safe planes), then press `*` or `Tab` to place new beacons live on the radar with arrow/`hjkl` keys or mouse click (up to 10 total beacons `*0`–`*9`). High scores from runs with placed beacons are tagged (e.g., `default+2b`).
-- **Auto-marking, auto-unmarking & auto-ignoring**: In default mode, when a flight command (including delayed `@bN`/`@aN` turns, circling approaches, or ground takeoff clearances) puts a plane on a deterministic safe course to land or exit at the required altitude with enough fuel, it is automatically ignored (`i`). When a delayed `@bN`/`@aN` command will not result in a safe exit or landing, a marked (or previously safe) plane is automatically unmarked (`u`) so it stays dimmed until the delayed maneuver triggers and re-marks it. Other non-delayed altitude, turn, or circle changes automatically re-mark (`m`) unmarked and ignored planes; explicit `m`/`u`/`i` commands are always honored.
+- **Auto-marking on new flight commands**: In default mode, unmarked and ignored planes automatically re-mark when given a non-delayed altitude, turn, or circle command that changes their flight plan (delayed `@bN`/`@aN` commands do not auto-mark).
 - **Active-command plane highlighting**: In default mode, typing a plane letter highlights the targeted plane on the radar (yellow background, elevated above overlapping planes) and in the info pane (bold yellow, including ground planes) until the command is submitted or cleared. Pass `-c` (`--classic`) to disable earned live beacons, delayed airport commands, auto-marking/ignoring, and active-command plane highlighting and play with original BSD rules.
+- **Opt-in auto-ignoring & auto-unmarking (`-i` / `--auto-ignore`)**: Off by default (and disabled when combined with `-c`). When enabled, any flight command (including delayed `@bN`/`@aN` turns, circling approaches, or ground takeoff clearances) that puts a plane on a deterministic safe course to land or exit at the required altitude with enough fuel automatically ignores it (`i`) and reports `Sent (auto-ignored): ...` in the status bar. Delayed `@bN`/`@aN` commands that do not result in a safe exit or landing automatically unmark (`u`) marked or previously safe planes (`Sent (auto-unmarked): ...`) so they stay dimmed until the delayed maneuver triggers and re-marks them. Explicit `m`/`u`/`i` commands are always honored.
 - **Opt-in flight-path & target highlighting (`-H` / `--highlight`)**: Off by default. When enabled, typing a plane letter highlights its existing destination, current/planned heading ray or circling orbit, and any queued delayed beacon/airport maneuver in magenta; typing a turn (`t<dir>`, `tl`/`tr`/`tL`/`tR`, `tt[abe*]<n>`), circle (`c`/`cl`/`cr`), or delayed location (`@b<n>` / `@a<n>`) highlights the new projected path/orbit and typed target(s) in bright red behind planes, beacons, and airports. When a plane is descending to altitude 0 (or while typing `a0`/`ad<n>` to 0), direction and circling highlights end at the exact touchdown cell marked with a bold inverted light-brown `><` (or highlight the airport itself in light brown when touching down there).
-- **Classic CLI options** (`-u`/`-?`, `-l`, `-s`/`-t`, `-p`, `-c`/`--classic`, `-H`/`--highlight`, `-g`/`-f <game>`, `-r <seed>`) and high-score tracking.
+- **Classic CLI options** (`-u`/`-?`, `-l`, `-s`/`-t`, `-p`, `-c`/`--classic`, `-i`/`--auto-ignore`, `-H`/`--highlight`, `-g`/`-f <game>`, `-r <seed>`) and high-score tracking.
 
 ## Quick Start
 
@@ -27,6 +28,9 @@ cargo run -- -l
 
 # Play the default airspace
 cargo run
+
+# Play with opt-in auto-ignore on safe exit/landing courses & auto-unmark on off-course delays
+cargo run -- -i
 
 # Play with opt-in magenta/red flight-path and turn-target highlighting
 cargo run -- -H
@@ -57,7 +61,7 @@ All commands begin with a plane letter (`a`–`z`, case-insensitive).
 | `tt[abe*]<n>` | Turn towards airport / beacon / exit `#n` |
 | `c` / `cl` / `cr` | Circle (clockwise by default, or left/right) |
 | `a[b*a]<n>` / `@[b*a]<n>` | Append to any turn/circle to execute upon reaching beacon `#n` (or airport `#n`, unless `-c`; circles at airports enter a left/right holding pattern lined up with the runway) |
-| `m` / `i` / `u` | Mark / Ignore / Unmark plane (auto-ignores safe exit/landing courses & auto-marks other new flight changes unless `-c`) |
+| `m` / `i` / `u` | Mark / Ignore / Unmark plane (auto-marks on new altitude/turn/circle unless `-c`; with `-i`, also auto-ignores safe exit/landing courses and auto-unmarks off-course delays) |
 | `*` / `Tab` (empty) | Enter live beacon-placement mode (arrows/`hjkl`/click, `Enter` place, `Esc` cancel) |
 | `?` | Show valid next keys |
 | `.` | Advance clock by one tick (works both while entering a command and on an empty prompt) |
