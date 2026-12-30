@@ -68,7 +68,6 @@ pub struct Plane {
     pub origin: Destination,
     pub destination: Destination,
     pub on_ground: bool,
-    pub move_parity: u32,
 }
 
 impl Plane {
@@ -93,6 +92,10 @@ impl Plane {
 
     /// Classic BSD `atc` information-panel command string.
     pub fn info_command_string(&self) -> String {
+        if self.altitude == 0 {
+            return format!("Holding @ {}", self.origin);
+        }
+
         if let Some(delayed) = self.delayed {
             let act = match delayed.action {
                 HeadingCommand::Circle(CircleDir::Left) => "Circle L".to_string(),
@@ -540,7 +543,6 @@ impl GameState {
             PlaneKind::Prop
         };
         let fuel = self.map.initial_fuel();
-        let move_parity = self.clock % 2;
 
         match origin {
             Destination::Exit(e_idx) => {
@@ -559,7 +561,6 @@ impl GameState {
                     origin,
                     destination,
                     on_ground: false,
-                    move_parity,
                 });
             }
             Destination::Airport(a_idx) => {
@@ -578,7 +579,6 @@ impl GameState {
                     origin,
                     destination,
                     on_ground: true,
-                    move_parity,
                 });
             }
         }
@@ -626,7 +626,10 @@ impl GameState {
             )));
         };
 
-        if plane_snapshot.on_ground {
+        // Classic BSD `input.c` checks `p.altitude == 0` so a prop launched on an odd tick
+        // (holding in `airborne` at altitude 0 until the next even tick) cannot turn, circle,
+        // or change mark status before lifting off.
+        if plane_snapshot.on_ground || plane_snapshot.altitude == 0 {
             match cmd {
                 PlaneCommand::SetAltitude(alt) => {
                     if !(0..=MAX_ALTITUDE).contains(&alt) {
@@ -790,8 +793,6 @@ impl GameState {
         for mut plane in self.ground.drain(..) {
             if plane.target_altitude > 0 {
                 plane.on_ground = false;
-                // Parity matches current clock so both jets and props climb and clear the runway immediately.
-                plane.move_parity = self.clock % 2;
                 self.airborne.push(plane);
             } else {
                 remaining_ground.push(plane);
@@ -807,7 +808,8 @@ impl GameState {
         for mut plane in &mut airborne_iter {
             let should_move = match plane.kind {
                 PlaneKind::Jet => true,
-                PlaneKind::Prop => (self.clock + plane.move_parity).is_multiple_of(2),
+                // Classic BSD atc (`update.c`): all prop planes move in lockstep on even ticks.
+                PlaneKind::Prop => self.clock.is_multiple_of(2),
             };
 
             if !should_move {

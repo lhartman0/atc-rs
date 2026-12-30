@@ -1153,7 +1153,6 @@ mod tests {
             origin,
             destination,
             on_ground,
-            move_parity: 0,
         }
     }
 
