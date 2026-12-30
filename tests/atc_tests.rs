@@ -230,6 +230,27 @@ fn command_input_supports_backspace_help_and_fast_forward() {
             }
         }
     );
+
+    // Setting an error on a populated buffer causes Enter to clear both error and buffer.
+    ci.set_error("No plane 'a'");
+    assert_eq!(ci.submit(), SubmitOutcome::Cleared);
+    assert!(ci.error_message.is_none());
+    assert!(ci.is_empty());
+
+    // Incomplete command error is also cleared on the next Enter.
+    assert!(ci.push_char('a'));
+    assert!(ci.push_char('a'));
+    assert!(matches!(ci.submit(), SubmitOutcome::Incomplete(_)));
+    assert!(ci.error_message.is_some());
+    assert_eq!(ci.submit(), SubmitOutcome::Cleared);
+    assert!(ci.error_message.is_none());
+    assert!(ci.is_empty());
+
+    // Error on an empty buffer clears without fast-forwarding; the next Enter fast-forwards.
+    ci.set_error("Need 3 safe for next beacon");
+    assert_eq!(ci.submit(), SubmitOutcome::Cleared);
+    assert!(ci.error_message.is_none());
+    assert_eq!(ci.submit(), SubmitOutcome::FastForward);
 }
 
 fn make_plane(
