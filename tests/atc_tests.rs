@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use atc_rs::command::{CommandInput, SubmitOutcome};
 use atc_rs::engine::{
     beacon_milestone, BeaconPlacementError, GameOverReason, GameState, Plane, PlaneCommand,
-    ENTRY_ALTITUDE, LOW_FUEL_THRESHOLD,
+    ENTRY_ALTITUDE, LOW_FUEL_THRESHOLD, SPAWN_CLEARANCE,
 };
 use atc_rs::map::{builtin_game_names, load_builtin_map, parse_map, BUILTIN_GAMES};
 use atc_rs::rng::Rng;
@@ -2623,4 +2623,89 @@ fn prop_border_exit_spawn_steps_inward_on_next_even_tick() {
         state.find_plane('b').unwrap().pos,
         Coord::new(exit6.pos.x + 1, exit6.pos.y)
     );
+}
+
+#[test]
+fn exit_spawn_enforces_bsd_four_unit_clearance() {
+    assert_eq!(SPAWN_CLEARANCE, 4);
+
+    // Single exit at (0, 7) heading East and single airport at (15, 7) heading West.
+    // Occupying the airport ground slot isolates all spawn attempts to exit #0.
+    let map = parse_map(
+        "clearance",
+        "update = 5; newplane = 5; width = 20; height = 15; exit: (0 7 d); airport: (15 7 a);",
+    )
+    .unwrap();
+    let mut state = GameState::new_empty(map, Rng::from_seed(42));
+
+    let mut ground_blocker = make_plane(
+        0,
+        PlaneKind::Prop,
+        Coord::new(15, 7),
+        Direction::WEST,
+        0,
+        Destination::Exit(0),
+        true,
+    );
+    ground_blocker.origin = Destination::Airport(0);
+    state.ground.push(ground_blocker);
+
+    // Any airborne plane within 4 cells in x and y and within 4000 ft of altitude 7 blocks exit #0.
+    for x in 0..=SPAWN_CLEARANCE {
+        state.airborne = vec![make_plane(
+            1,
+            PlaneKind::Prop,
+            Coord::new(x, 7),
+            Direction::EAST,
+            ENTRY_ALTITUDE,
+            Destination::Airport(0),
+            false,
+        )];
+        assert!(
+            !state.try_spawn_plane(),
+            "exit should stay blocked while plane is at distance {}",
+            x
+        );
+    }
+
+    // Diagonal + altitude boundary: |dx| == 4, |dy| == 4, |dalt| == 4 still blocks.
+    state.airborne = vec![make_plane(
+        1,
+        PlaneKind::Prop,
+        Coord::new(SPAWN_CLEARANCE, 7 + SPAWN_CLEARANCE),
+        Direction::EAST,
+        ENTRY_ALTITUDE - SPAWN_CLEARANCE,
+        Destination::Airport(0),
+        false,
+    )];
+    assert!(!state.try_spawn_plane());
+
+    // Once the plane moves to distance 5 from the exit, a new plane can enter there.
+    state.airborne = vec![make_plane(
+        1,
+        PlaneKind::Prop,
+        Coord::new(SPAWN_CLEARANCE + 1, 7),
+        Direction::EAST,
+        ENTRY_ALTITUDE,
+        Destination::Airport(0),
+        false,
+    )];
+    assert!(state.try_spawn_plane());
+    assert_eq!(state.airborne.len(), 2);
+    assert_eq!(state.airborne[1].pos, Coord::new(0, 7));
+    assert_eq!(state.airborne[1].altitude, ENTRY_ALTITUDE);
+
+    // Likewise, > 4000 ft altitude separation (alt 2 vs entry alt 7) unblocks the exit.
+    state.airborne = vec![make_plane(
+        1,
+        PlaneKind::Prop,
+        Coord::new(1, 7),
+        Direction::EAST,
+        ENTRY_ALTITUDE - SPAWN_CLEARANCE - 1,
+        Destination::Airport(0),
+        false,
+    )];
+    assert!(state.try_spawn_plane());
+    assert_eq!(state.airborne.len(), 2);
+    assert_eq!(state.airborne[1].pos, Coord::new(0, 7));
 }

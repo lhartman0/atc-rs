@@ -10,6 +10,9 @@ use crate::types::{
 pub const MAX_ALTITUDE: i32 = 9;
 pub const ENTRY_ALTITUDE: i32 = 7;
 pub const EXIT_ALTITUDE: i32 = 9;
+/// Minimum clearance distance (in grid cells and 1000-ft altitude units) required around
+/// an exit before spawning a new plane there (matches classic BSD `too_close(p1, &p, 4)`).
+pub const SPAWN_CLEARANCE: i32 = 4;
 pub const LOW_FUEL_THRESHOLD: i32 = 15;
 pub const MAX_PLANES: usize = 26;
 pub const INITIAL_BEACON_COST: u32 = 3;
@@ -473,11 +476,11 @@ impl GameState {
             && (p1.altitude - p2.altitude).abs() <= 1
     }
 
-    fn too_close_to_point(&self, pos: Coord, altitude: i32) -> bool {
+    fn too_close_to_point(&self, pos: Coord, altitude: i32, dist: i32) -> bool {
         self.airborne.iter().any(|p| {
-            (p.pos.x - pos.x).abs() <= 1
-                && (p.pos.y - pos.y).abs() <= 1
-                && (p.altitude - altitude).abs() <= 1
+            (p.pos.x - pos.x).abs() <= dist
+                && (p.pos.y - pos.y).abs() <= dist
+                && (p.altitude - altitude).abs() <= dist
         })
     }
 
@@ -506,7 +509,7 @@ impl GameState {
             match self.portal_by_index(idx) {
                 Destination::Exit(e_idx) => {
                     let exit = &self.map.exits[e_idx];
-                    if !self.too_close_to_point(exit.pos, ENTRY_ALTITUDE) {
+                    if !self.too_close_to_point(exit.pos, ENTRY_ALTITUDE, SPAWN_CLEARANCE) {
                         chosen_origin = Some(idx);
                         break;
                     }
