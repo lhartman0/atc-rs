@@ -54,6 +54,27 @@ impl fmt::Display for BeaconPlacementError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeaconSwapError {
+    Disabled,
+    NotEnoughBeacons,
+    InvalidBeacon(usize),
+    SameBeacon(usize),
+}
+
+impl fmt::Display for BeaconSwapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => write!(f, "Beacon swapping is disabled in classic mode"),
+            Self::NotEnoughBeacons => write!(f, "Need at least 2 beacons to swap"),
+            Self::InvalidBeacon(idx) => write!(f, "No beacon #{}", idx),
+            Self::SameBeacon(idx) => write!(f, "Beacon *{} is already #{}", idx, idx),
+        }
+    }
+}
+
+impl std::error::Error for BeaconSwapError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plane {
     pub id: u8,
     pub kind: PlaneKind,
@@ -394,6 +415,56 @@ impl GameState {
         self.beacon_credits -= 1;
         self.beacons_added += 1;
         Ok(idx)
+    }
+
+    /// Check whether the player can currently swap two existing beacon numbers.
+    pub fn can_swap_beacons(&self) -> Result<(), BeaconSwapError> {
+        if self.classic_mode {
+            return Err(BeaconSwapError::Disabled);
+        }
+        if self.map.beacons.len() < 2 {
+            return Err(BeaconSwapError::NotEnoughBeacons);
+        }
+        Ok(())
+    }
+
+    /// Check whether the player can open beacon cursor mode (either to place or to swap beacons).
+    pub fn can_open_beacon_cursor(&self) -> Result<(), BeaconPlacementError> {
+        if self.classic_mode {
+            return Err(BeaconPlacementError::Disabled);
+        }
+        if self.can_enter_beacon_mode().is_ok() || self.can_swap_beacons().is_ok() {
+            Ok(())
+        } else {
+            self.can_enter_beacon_mode()
+        }
+    }
+
+    /// Swap the numbers of two existing beacons (`*a <-> *b`) and remap any queued delayed
+    /// `@bN` commands so active planes stay bound to the same physical beacon coordinates.
+    pub fn swap_beacons(&mut self, a: usize, b: usize) -> Result<(), BeaconSwapError> {
+        self.can_swap_beacons()?;
+        let len = self.map.beacons.len();
+        if a >= len {
+            return Err(BeaconSwapError::InvalidBeacon(a));
+        }
+        if b >= len {
+            return Err(BeaconSwapError::InvalidBeacon(b));
+        }
+        if a == b {
+            return Err(BeaconSwapError::SameBeacon(a));
+        }
+        self.map.beacons.swap(a, b);
+        for plane in self.airborne.iter_mut().chain(self.ground.iter_mut()) {
+            if let Some(delayed) = &mut plane.delayed {
+                if delayed.beacon == a {
+                    delayed.beacon = b;
+                } else if delayed.beacon == b {
+                    delayed.beacon = a;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Game name recorded in the high-score table (tagged with `+Nb` if beacons were added).

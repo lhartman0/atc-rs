@@ -139,7 +139,7 @@ impl CommandInput {
                 if self.classic_mode {
                     "a-z (plane) | <Enter> tick | Ctrl-C quit"
                 } else {
-                    "a-z (plane) | */Tab place beacon | <Enter> tick | Ctrl-C quit"
+                    "a-z (plane) | */Tab place/swap beacon | <Enter> tick | Ctrl-C quit"
                 }
             }
             ParserState::Action => "a(ltitude) c(ircle) t(urn) m(ark) i(gnore) u(nmark)",

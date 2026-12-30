@@ -2,8 +2,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use atc_rs::command::{CommandInput, SubmitOutcome};
 use atc_rs::engine::{
-    beacon_milestone, BeaconPlacementError, GameOverReason, GameState, Plane, PlaneCommand,
-    ENTRY_ALTITUDE, LOW_FUEL_THRESHOLD,
+    beacon_milestone, BeaconPlacementError, BeaconSwapError, GameOverReason, GameState, Plane,
+    PlaneCommand, ENTRY_ALTITUDE, LOW_FUEL_THRESHOLD,
 };
 use atc_rs::map::{builtin_game_names, load_builtin_map, parse_map, BUILTIN_GAMES};
 use atc_rs::rng::Rng;
@@ -1043,6 +1043,218 @@ fn classic_mode_disables_earned_live_beacons() {
     // CommandInput in classic mode omits live-beacon placement from `?` help.
     let classic_input = CommandInput::new().with_classic_mode(true);
     assert!(!classic_input.available_help().contains("*/Tab"));
+}
+
+#[test]
+fn swapping_beacon_numbers_remaps_delayed_commands_and_preserves_scores() {
+    // `Killer` has 4 beacons: *0=(12,7), *1=(12,17), *2=(14,10), *3=(20,15).
+    let map = load_builtin_map("Killer").unwrap().unwrap();
+    let b0_orig = map.beacons[0].pos;
+    let b1_orig = map.beacons[1].pos;
+    let b2_orig = map.beacons[2].pos;
+    let mut state = GameState::new_empty(map, Rng::from_seed(51));
+    state.beacon_credits = 1;
+
+    // Plane 'a' approaches b0_orig (12,7) from west with delayed turn NORTH @ b0.
+    state.airborne.push(Plane {
+        id: 0,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Marked,
+        pos: Coord::new(b0_orig.x - 1, b0_orig.y),
+        dir: Direction::EAST,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: None,
+        altitude: 7,
+        target_altitude: 7,
+        fuel: 40,
+        origin: Destination::Exit(0),
+        destination: Destination::Exit(2),
+        on_ground: false,
+    });
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::NORTH,
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap();
+
+    // Plane 'b' approaches b1_orig (12,17) from west with delayed circle right @ b1.
+    state.airborne.push(Plane {
+        id: 1,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Marked,
+        pos: Coord::new(b1_orig.x - 2, b1_orig.y),
+        dir: Direction::EAST,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: None,
+        altitude: 7,
+        target_altitude: 7,
+        fuel: 40,
+        origin: Destination::Exit(0),
+        destination: Destination::Exit(2),
+        on_ground: false,
+    });
+    state
+        .apply_command(
+            'b',
+            PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at_beacon: Some(1),
+            },
+        )
+        .unwrap();
+
+    // Plane 'c' approaches b2_orig (14,10) from west with delayed turn SOUTH @ b2 (unaffected).
+    state.airborne.push(Plane {
+        id: 2,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Marked,
+        pos: Coord::new(b2_orig.x - 2, b2_orig.y),
+        dir: Direction::EAST,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: None,
+        altitude: 5,
+        target_altitude: 5,
+        fuel: 40,
+        origin: Destination::Exit(0),
+        destination: Destination::Exit(2),
+        on_ground: false,
+    });
+    state
+        .apply_command(
+            'c',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at_beacon: Some(2),
+            },
+        )
+        .unwrap();
+
+    // Swap *0 <-> *1.
+    state.swap_beacons(0, 1).unwrap();
+    assert_eq!(state.map.beacons[0].pos, b1_orig);
+    assert_eq!(state.map.beacons[1].pos, b0_orig);
+    assert_eq!(state.map.beacons[2].pos, b2_orig);
+
+    // Swapping does not consume credits or tag high scores.
+    assert_eq!(state.beacon_credits, 1);
+    assert_eq!(state.beacons_added, 0);
+    assert_eq!(state.score_game_name(), "Killer");
+
+    // Delayed commands stay attached to their physical coordinates via remapped indices.
+    let pa = state.find_plane('a').unwrap();
+    assert_eq!(pa.delayed.unwrap().beacon, 1);
+    assert!(pa.info_line().contains("@ b1"));
+
+    let pb = state.find_plane('b').unwrap();
+    assert_eq!(pb.delayed.unwrap().beacon, 0);
+    assert!(pb.info_line().contains("@ b0"));
+
+    let pc = state.find_plane('c').unwrap();
+    assert_eq!(pc.delayed.unwrap().beacon, 2);
+    assert!(pc.info_line().contains("@ b2"));
+
+    // Plain radar rendering shows *1 at b0_orig and *0 at b1_orig.
+    let lines = render_radar_plain(&state);
+    let col0 = (b0_orig.x as usize) * 2;
+    let col1 = (b1_orig.x as usize) * 2;
+    assert_eq!(&lines[b0_orig.y as usize][col0..col0 + 2], "*1");
+    assert_eq!(&lines[b1_orig.y as usize][col1..col1 + 2], "*0");
+
+    // Plane 'a' reaches b0_orig (now *1) on tick 1 and turns NORTH on tick 2.
+    state.step();
+    assert_eq!(state.find_plane('a').unwrap().pos, b0_orig);
+    state.step();
+    let pa_after = state.find_plane('a').unwrap();
+    assert_eq!(pa_after.dir, Direction::NORTH);
+    assert_eq!(pa_after.pos, Coord::new(b0_orig.x, b0_orig.y - 1));
+    assert!(pa_after.delayed.is_none());
+
+    // New TurnTowards Beacon(0) resolves to the new *0 location (b1_orig = (12, 17)), which is SOUTH of 'a'.
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Beacon(0),
+                at_beacon: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        state.find_plane('a').unwrap().heading_cmd,
+        HeadingCommand::TurnTo(Direction::SOUTH)
+    );
+}
+
+#[test]
+fn beacon_swap_validation_errors_and_cursor_eligibility() {
+    // 1. Classic mode disables swapping and cursor opening.
+    let classic_map = load_builtin_map("default").unwrap().unwrap();
+    let mut classic = GameState::new_empty(classic_map, Rng::from_seed(1)).with_classic_mode(true);
+    assert_eq!(classic.can_swap_beacons(), Err(BeaconSwapError::Disabled));
+    assert_eq!(
+        classic.can_open_beacon_cursor(),
+        Err(BeaconPlacementError::Disabled)
+    );
+    assert_eq!(classic.swap_beacons(0, 1), Err(BeaconSwapError::Disabled));
+    assert!(format!("{}", BeaconSwapError::Disabled).contains("classic mode"));
+
+    // 2. 1-beacon map (`easy`) cannot swap; cursor stays blocked at 0 credits until credit is earned.
+    let easy_map = load_builtin_map("easy").unwrap().unwrap();
+    let mut easy = GameState::new_empty(easy_map, Rng::from_seed(2));
+    assert_eq!(
+        easy.can_swap_beacons(),
+        Err(BeaconSwapError::NotEnoughBeacons)
+    );
+    assert_eq!(
+        easy.swap_beacons(0, 0),
+        Err(BeaconSwapError::NotEnoughBeacons)
+    );
+    assert_eq!(
+        easy.can_open_beacon_cursor(),
+        Err(BeaconPlacementError::NoCredits {
+            needed_safe_planes: 3
+        })
+    );
+    assert!(format!("{}", BeaconSwapError::NotEnoughBeacons).contains("at least 2"));
+    easy.beacon_credits = 1;
+    assert!(easy.can_open_beacon_cursor().is_ok());
+
+    // 3. 2-beacon map (`default`) with 0 credits can open cursor for swapping while placement still needs credits.
+    let default_map = load_builtin_map("default").unwrap().unwrap();
+    let mut def = GameState::new_empty(default_map, Rng::from_seed(3));
+    assert!(def.can_enter_beacon_mode().is_err());
+    assert!(def.can_swap_beacons().is_ok());
+    assert!(def.can_open_beacon_cursor().is_ok());
+    assert_eq!(
+        def.swap_beacons(2, 0),
+        Err(BeaconSwapError::InvalidBeacon(2))
+    );
+    assert_eq!(
+        def.swap_beacons(0, 5),
+        Err(BeaconSwapError::InvalidBeacon(5))
+    );
+    assert_eq!(def.swap_beacons(1, 1), Err(BeaconSwapError::SameBeacon(1)));
+    assert_eq!(
+        format!("{}", BeaconSwapError::InvalidBeacon(5)),
+        "No beacon #5"
+    );
+    assert_eq!(
+        format!("{}", BeaconSwapError::SameBeacon(1)),
+        "Beacon *1 is already #1"
+    );
+
+    // 4. Full 10-beacon map (`box`) at placement cap still allows opening cursor to swap beacons.
+    let box_map = load_builtin_map("box").unwrap().unwrap();
+    let box_state = GameState::new_empty(box_map, Rng::from_seed(4));
+    assert_eq!(
+        box_state.can_enter_beacon_mode(),
+        Err(BeaconPlacementError::LimitReached)
+    );
+    assert!(box_state.can_open_beacon_cursor().is_ok());
 }
 
 #[test]
