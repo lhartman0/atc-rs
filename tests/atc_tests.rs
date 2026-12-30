@@ -7,11 +7,11 @@ use atc_rs::engine::{
 };
 use atc_rs::map::{builtin_game_names, load_builtin_map, parse_map, BUILTIN_GAMES};
 use atc_rs::rng::Rng;
-use atc_rs::score::{format_score_table, load_scores, record_score, ScoreEntry};
+use atc_rs::score::{finish_game, format_score_table, load_scores, record_score, ScoreEntry};
 use atc_rs::types::{
     CircleDir, Coord, Destination, Direction, HeadingCommand, NavTarget, PlaneKind, PlaneStatus,
 };
-use atc_rs::ui::{render_radar_plain, screen_to_radar_coord};
+use atc_rs::ui::{render_radar_plain, screen_to_radar_coord, RunResult};
 
 #[test]
 fn all_15_classic_bsd_maps_parse_and_validate() {
@@ -491,6 +491,126 @@ fn delayed_beacon_command_executes_and_remarks_unmarked_plane() {
 }
 
 #[test]
+fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+    // Beacon 0 is at (12, 7); Beacon 1 is at (12, 17).
+    let b0 = Coord::new(12, 7);
+
+    // Geometry helper checks: cardinal, diagonal, behind, off-axis, same cell.
+    assert!(Direction::EAST.is_in_flight_path(Coord::new(5, 7), b0));
+    assert!(!Direction::WEST.is_in_flight_path(Coord::new(5, 7), b0));
+    assert!(!Direction::EAST.is_in_flight_path(Coord::new(5, 6), b0));
+    assert!(!Direction::EAST.is_in_flight_path(b0, b0)); // already on beacon
+    assert!(Direction::NORTH_WEST.is_in_flight_path(Coord::new(15, 10), b0));
+    assert!(!Direction::NORTH_WEST.is_in_flight_path(Coord::new(15, 9), b0)); // same quadrant, off 45 deg
+    assert!(!Direction::SOUTH_EAST.is_in_flight_path(Coord::new(15, 10), b0)); // opposite ray
+
+    let mut state = GameState::new_empty(map, Rng::from_seed(1));
+    // Place Jet 'a' at (15, 9) heading North-West (off diagonal from b0 at (12, 7)).
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(15, 9),
+        Direction::NORTH_WEST,
+        5,
+        Destination::Exit(0),
+        false,
+    ));
+
+    // All delayable command variants reject off-path beacons and leave plane unchanged.
+    for cmd in [
+        PlaneCommand::TurnTo {
+            dir: Direction::NORTH,
+            at_beacon: Some(0),
+        },
+        PlaneCommand::TurnRelative {
+            clockwise: true,
+            steps: 1,
+            at_beacon: Some(0),
+        },
+        PlaneCommand::TurnTowards {
+            target: NavTarget::Exit(0),
+            at_beacon: Some(0),
+        },
+        PlaneCommand::Circle {
+            dir: CircleDir::Left,
+            at_beacon: Some(0),
+        },
+    ] {
+        let err = state.apply_command('a', cmd).unwrap_err();
+        assert_eq!(err.message, "Beacon is not in flight path");
+        assert!(state.find_plane('a').unwrap().delayed.is_none());
+    }
+
+    // Move 'a' onto the exact 45-degree diagonal (15, 10) -> (12, 7): now accepted.
+    state.airborne[0].pos = Coord::new(15, 10);
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::NORTH,
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap();
+    assert!(state.find_plane('a').unwrap().delayed.is_some());
+
+    // Rejected off-path command (beacon 1 at (12, 17)) preserves the existing delayed command.
+    let err = state
+        .apply_command(
+            'a',
+            PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at_beacon: Some(1),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.message, "Beacon is not in flight path");
+    assert_eq!(state.find_plane('a').unwrap().delayed.unwrap().beacon, 0);
+
+    // Already standing on beacon 0 is rejected (strictly ahead required).
+    state.airborne[0].pos = b0;
+    let err = state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.message, "Beacon is not in flight path");
+
+    // Queueing a delayed command cancels an active immediate circle so the plane stays on path.
+    state.airborne[0].pos = Coord::new(10, 7);
+    state.airborne[0].dir = Direction::EAST;
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at_beacon: None,
+            },
+        )
+        .unwrap();
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at_beacon: Some(0),
+            },
+        )
+        .unwrap();
+    state.step(); // (11, 7) still East
+    state.step(); // (12, 7) reaches beacon 0
+    state.step(); // triggers turn South -> (12, 8)
+    let p = state.find_plane('a').unwrap();
+    assert_eq!(p.pos, Coord::new(12, 8));
+    assert_eq!(p.dir, Direction::SOUTH);
+}
+
+#[test]
 fn circling_orbits_in_four_move_loop() {
     let map = load_builtin_map("default").unwrap().unwrap();
     let mut state = GameState::new_empty(map, Rng::from_seed(1));
@@ -758,8 +878,9 @@ fn beacon_placement_rules_and_immediate_command_usability() {
     assert_eq!(state.beacons_added, 1);
     assert_eq!(state.score_game_name(), "default+1b");
 
-    // Delayed command on the freshly placed beacon #2 works immediately.
-    state
+    // Delayed command on beacon #2 cannot target a plane already standing on it,
+    // but works immediately for an approaching plane on its flight path.
+    assert!(state
         .apply_command(
             'a',
             PlaneCommand::TurnTo {
@@ -767,15 +888,35 @@ fn beacon_placement_rules_and_immediate_command_usability() {
                 at_beacon: Some(2),
             },
         )
-        .unwrap();
-    state.step(); // triggers turn South at (18, 7) and moves to (18, 8)
-    let p = state.find_plane('a').unwrap();
-    assert_eq!(p.pos, Coord::new(18, 8));
-    assert_eq!(p.dir, Direction::SOUTH);
+        .is_err());
 
-    // Now that plane moved off (18, 7), radar renders `*2` at col 36..38 on row 7.
+    state.step(); // 'a' moves off (18, 7) to (19, 7); radar now renders `*2` at col 36..38 on row 7.
     let radar = render_radar_plain(&state);
     assert_eq!(&radar[7][36..38], "*2");
+
+    state.airborne.push(make_plane(
+        1,
+        PlaneKind::Jet,
+        Coord::new(17, 7),
+        Direction::EAST,
+        5,
+        Destination::Exit(4),
+        false,
+    ));
+    state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at_beacon: Some(2),
+            },
+        )
+        .unwrap();
+    state.step(); // 'b' reaches (18, 7)
+    state.step(); // triggers turn South at (18, 7) and moves to (18, 8)
+    let p = state.find_plane('b').unwrap();
+    assert_eq!(p.pos, Coord::new(18, 8));
+    assert_eq!(p.dir, Direction::SOUTH);
 
     // Placing a second beacon updates score tag to `default+2b`.
     assert_eq!(state.place_beacon(Coord::new(5, 5)), Ok(3));
@@ -1247,10 +1388,11 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
     assert_eq!(state.find_plane('a').unwrap().target_altitude, 4);
 
     // Airborne plane commands: Climb/Descend bounds, Mark/Ignore/Unmark, TurnRelative, TurnTowards, info_line.
+    // Place 'b' at (12, 10) heading North so beacon 0 at (12, 7) lies directly in its flight path.
     state.airborne.push(make_plane(
         1,
         PlaneKind::Jet,
-        Coord::new(15, 10),
+        Coord::new(12, 10),
         Direction::NORTH,
         5,
         Destination::Exit(0),
@@ -1984,4 +2126,236 @@ fn classic_mode_does_not_auto_mark_on_altitude_or_turn_commands() {
             .unwrap();
         assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
     }
+}
+
+fn temp_score_path(label: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut p = std::env::temp_dir();
+    p.push(format!(
+        "atc_rs_exit_test_{}_{}_{}.tsv",
+        label,
+        std::process::id(),
+        nanos
+    ));
+    let _ = std::fs::remove_file(&p);
+    p
+}
+
+#[test]
+fn finish_game_records_score_and_prints_regular_scoreboard() {
+    let path = temp_score_path("official");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+
+    finish_game(
+        "default",
+        true,
+        RunResult {
+            safe_planes: 7,
+            time_ticks: 140,
+            real_secs: 95,
+            beacons_added: 0,
+            score_game_name: "default".to_string(),
+            quit_early: false,
+            reason: Some("Plane 'a' ran out of fuel.".to_string()),
+        },
+        &path,
+        "alice".to_string(),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(stderr.is_empty());
+
+    let expected_table = format_score_table(&load_scores(&path));
+    assert_eq!(
+        stdout,
+        format!(
+            "Plane 'a' ran out of fuel.\nGame 'default': 7 plane(s) safe in 140 ticks.\n\n{}",
+            expected_table
+        )
+    );
+    assert!(stdout.contains("Name"));
+    assert!(stdout.contains("alice"));
+    assert!(stdout.contains("1:35"));
+
+    // Second run with beacons added prints beacon summary and both ranked entries.
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    finish_game(
+        "default",
+        true,
+        RunResult {
+            safe_planes: 12,
+            time_ticks: 210,
+            real_secs: 185,
+            beacons_added: 2,
+            score_game_name: "default+2b".to_string(),
+            quit_early: false,
+            reason: None,
+        },
+        &path,
+        "bob".to_string(),
+        &mut out2,
+        &mut err2,
+    )
+    .unwrap();
+
+    let stdout2 = String::from_utf8(out2).unwrap();
+    assert!(err2.is_empty());
+    assert!(stdout2
+        .starts_with("Game 'default': 12 plane(s) safe in 210 ticks (2 beacon(s) added).\n\n"));
+    assert!(stdout2.ends_with(&format_score_table(&load_scores(&path))));
+    assert!(stdout2.contains("default+2b"));
+    assert!(stdout2.find("bob").unwrap() < stdout2.find("alice").unwrap());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn finish_game_records_early_quit_on_official_map_and_skips_custom_map() {
+    let path = temp_score_path("early_quit_and_custom");
+
+    // Custom map with no prior scores does not record and prints empty scoreboard message.
+    let mut out_empty = Vec::new();
+    let mut err_empty = Vec::new();
+    finish_game(
+        "custom",
+        false,
+        RunResult {
+            safe_planes: 99,
+            time_ticks: 10,
+            real_secs: 5,
+            beacons_added: 0,
+            score_game_name: "custom".to_string(),
+            quit_early: false,
+            reason: None,
+        },
+        &path,
+        "tester".to_string(),
+        &mut out_empty,
+        &mut err_empty,
+    )
+    .unwrap();
+
+    let stdout_empty = String::from_utf8(out_empty).unwrap();
+    assert!(err_empty.is_empty());
+    assert_eq!(
+        stdout_empty,
+        "Game 'custom': 99 plane(s) safe in 10 ticks.\n\nNo scores recorded yet.\n"
+    );
+    assert!(load_scores(&path).is_empty());
+
+    // Early quit on an official map records the score and prints it on the scoreboard.
+    let mut out_quit = Vec::new();
+    let mut err_quit = Vec::new();
+    finish_game(
+        "default",
+        true,
+        RunResult {
+            safe_planes: 3,
+            time_ticks: 50,
+            real_secs: 30,
+            beacons_added: 0,
+            score_game_name: "default".to_string(),
+            quit_early: true,
+            reason: None,
+        },
+        &path,
+        "quitter".to_string(),
+        &mut out_quit,
+        &mut err_quit,
+    )
+    .unwrap();
+
+    let stdout_quit = String::from_utf8(out_quit).unwrap();
+    assert!(err_quit.is_empty());
+    let expected_table = format_score_table(&load_scores(&path));
+    assert_eq!(
+        stdout_quit,
+        format!(
+            "Game 'default': 3 plane(s) safe in 50 ticks.\n\n{}",
+            expected_table
+        )
+    );
+    assert!(stdout_quit.contains("quitter"));
+    assert_eq!(load_scores(&path).len(), 1);
+
+    // Exiting a custom map still prints existing official scores without adding the custom run.
+    let mut out_custom = Vec::new();
+    let mut err_custom = Vec::new();
+    finish_game(
+        "custom",
+        false,
+        RunResult {
+            safe_planes: 99,
+            time_ticks: 10,
+            real_secs: 5,
+            beacons_added: 0,
+            score_game_name: "custom".to_string(),
+            quit_early: false,
+            reason: None,
+        },
+        &path,
+        "tester".to_string(),
+        &mut out_custom,
+        &mut err_custom,
+    )
+    .unwrap();
+
+    let stdout_custom = String::from_utf8(out_custom).unwrap();
+    assert!(err_custom.is_empty());
+    assert!(stdout_custom.contains("quitter"));
+    assert!(!stdout_custom.contains("tester"));
+    assert_eq!(load_scores(&path).len(), 1);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn finish_game_warns_and_still_prints_scoreboard_if_save_fails() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir_path = std::env::temp_dir().join(format!(
+        "atc_rs_exit_test_dir_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(&dir_path).unwrap();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    finish_game(
+        "default",
+        true,
+        RunResult {
+            safe_planes: 4,
+            time_ticks: 80,
+            real_secs: 45,
+            beacons_added: 0,
+            score_game_name: "default".to_string(),
+            quit_early: false,
+            reason: None,
+        },
+        &dir_path,
+        "alice".to_string(),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(stderr.contains("Warning: could not save score:"));
+    assert!(stdout.ends_with("No scores recorded yet.\n"));
+
+    let _ = std::fs::remove_dir(&dir_path);
 }
