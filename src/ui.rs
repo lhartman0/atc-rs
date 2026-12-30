@@ -15,7 +15,9 @@ use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlt
 use crate::command::{CommandInput, SubmitOutcome};
 use crate::engine::{GameState, Plane, PlaneCommand};
 use crate::map::{AirspaceMap, MAX_OBJECTS};
-use crate::types::{Coord, Destination, Direction, HeadingCommand, NavTarget, PlaneStatus};
+use crate::types::{
+    CircleDir, Coord, Destination, Direction, HeadingCommand, NavTarget, PlaneStatus,
+};
 
 /// RAII terminal guard guaranteeing raw mode, mouse capture, and alternate screen are always restored.
 struct TerminalGuard;
@@ -144,14 +146,25 @@ struct PreviewRay {
     stop_at: Option<Coord>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewCircle {
+    origin: Coord,
+    entry_dir: Direction,
+    circle_dir: CircleDir,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CommandPreview {
     /// Existing flight-plan rays rendered in `Magenta` (current/planned heading, approach leg, delayed turn).
     existing_rays: Vec<PreviewRay>,
+    /// Existing holding-pattern orbit rendered in `Magenta` (active or queued delayed circle).
+    existing_circle: Option<PreviewCircle>,
     /// Existing flight-plan targets rendered in bold `Magenta` (destination and existing delayed beacon).
     existing_targets: Vec<NavTarget>,
     /// Newly typed turn ray rendered in bright `Red`.
     active_ray: Option<PreviewRay>,
+    /// Newly typed circling holding-pattern orbit rendered in bright `Red`.
+    active_circle: Option<PreviewCircle>,
     /// Newly typed navigation target (`tt[abe]<n>`) rendered in bold bright `Red`.
     active_target: Option<NavTarget>,
     /// Newly typed delayed beacon (`@b<n>`) rendered in bold bright `Red`.
@@ -226,22 +239,41 @@ fn command_preview(
                         stop_at: Some(beacon.pos),
                     });
                 }
-                if let HeadingCommand::TurnTo(dir) = delayed.action {
-                    preview.existing_rays.push(PreviewRay {
-                        origin: beacon.pos,
-                        dir,
-                        stop_at: None,
-                    });
+                match delayed.action {
+                    HeadingCommand::TurnTo(dir) => {
+                        preview.existing_rays.push(PreviewRay {
+                            origin: beacon.pos,
+                            dir,
+                            stop_at: None,
+                        });
+                    }
+                    HeadingCommand::Circle(circle_dir) => {
+                        preview.existing_circle = Some(PreviewCircle {
+                            origin: beacon.pos,
+                            entry_dir: plane.dir,
+                            circle_dir,
+                        });
+                    }
+                    HeadingCommand::Maintain => {}
                 }
                 return;
             }
         }
-        if !matches!(plane.heading_cmd, HeadingCommand::Circle(_)) {
-            preview.existing_rays.push(PreviewRay {
-                origin: plane.pos,
-                dir: plane.planned_heading(),
-                stop_at: None,
-            });
+        match plane.heading_cmd {
+            HeadingCommand::Circle(circle_dir) => {
+                preview.existing_circle = Some(PreviewCircle {
+                    origin: plane.pos,
+                    entry_dir: plane.dir,
+                    circle_dir,
+                });
+            }
+            HeadingCommand::Maintain | HeadingCommand::TurnTo(_) => {
+                preview.existing_rays.push(PreviewRay {
+                    origin: plane.pos,
+                    dir: plane.planned_heading(),
+                    stop_at: None,
+                });
+            }
         }
     };
 
@@ -318,8 +350,14 @@ fn command_preview(
                 }
             }
         }
-        PlaneCommand::Circle { at_beacon, .. } => {
-            let _ = resolve_delay_origin(at_beacon, &mut preview);
+        PlaneCommand::Circle { dir, at_beacon } => {
+            if let Some(origin) = resolve_delay_origin(at_beacon, &mut preview) {
+                preview.active_circle = Some(PreviewCircle {
+                    origin,
+                    entry_dir: plane.dir,
+                    circle_dir: dir,
+                });
+            }
         }
         PlaneCommand::SetAltitude(_)
         | PlaneCommand::Climb(_)
@@ -356,6 +394,30 @@ fn draw_preview_ray(
         let y = cur.y as usize;
         grid[y][x] = RadarCell::new(ch0, ch1, style);
         cur = Coord::new(cur.x + dx, cur.y + dy);
+    }
+}
+
+fn draw_preview_circle(
+    grid: &mut [Vec<RadarCell>],
+    map: &AirspaceMap,
+    circle: PreviewCircle,
+    style: CellStyle,
+) {
+    let mut cur = circle.origin;
+    let mut dir = circle.entry_dir;
+    for _ in 0..3 {
+        dir = match circle.circle_dir {
+            CircleDir::Left => dir.turn_ccw(2),
+            CircleDir::Right => dir.turn_cw(2),
+        };
+        let (dx, dy) = dir.delta();
+        cur = Coord::new(cur.x + dx, cur.y + dy);
+        if !map.is_inside_strict(cur) {
+            break;
+        }
+        let x = cur.x as usize;
+        let y = cur.y as usize;
+        grid[y][x] = RadarCell::new('o', ' ', style);
     }
 }
 
@@ -415,13 +477,19 @@ fn build_radar_cells(
         }
     }
 
-    // 2.5. Command preview rays (drawn behind exits, beacons, airports, and planes;
-    //      bright red active ray draws over magenta existing rays).
+    // 2.5. Command preview rays & circling orbits (drawn behind exits, beacons, airports, and planes;
+    //      bright red active previews draw over magenta existing previews).
     for &ray in &preview.existing_rays {
         draw_preview_ray(&mut grid, map, ray, CellStyle::ExistingLine);
     }
+    if let Some(circle) = preview.existing_circle {
+        draw_preview_circle(&mut grid, map, circle, CellStyle::ExistingLine);
+    }
     if let Some(ray) = preview.active_ray {
         draw_preview_ray(&mut grid, map, ray, CellStyle::PreviewLine);
+    }
+    if let Some(circle) = preview.active_circle {
+        draw_preview_circle(&mut grid, map, circle, CellStyle::PreviewLine);
     }
 
     // 3. Exits (along borders)
@@ -2872,7 +2940,7 @@ mod tests {
 
     #[test]
     fn command_preview_highlights_existing_flight_plans_and_delays_in_magenta() {
-        use crate::types::{CircleDir, DelayedCommand};
+        use crate::types::DelayedCommand;
 
         let map_src = "\
             update = 5; newplane = 5; width = 12; height = 10;\n\
@@ -3018,21 +3086,57 @@ mod tests {
         assert_eq!(grid_b[1][9].chars, ['/', ' ']);
         assert_eq!(grid_b[1][9].style, CellStyle::ExistingLine);
 
-        // 4. Typing 'e' (existing delayed circle @ b0) shows approach leg to *0 + *0 in Magenta, no post-beacon ray.
+        // 4. Typing 'e' (existing delayed circle left @ b0) shows approach leg to *0,
+        //    *0 in Magenta, and CCW holding orbit around *0: (6,3), (5,3), (5,4) in Magenta.
         input.clear();
         input.push_char('e');
         let prev_e = command_preview(&state, &input, cursor, false, opts_on);
         assert_eq!(prev_e.existing_rays.len(), 1);
         assert_eq!(prev_e.existing_rays[0].stop_at, Some(Coord::new(6, 4)));
+        assert_eq!(
+            prev_e.existing_circle,
+            Some(PreviewCircle {
+                origin: Coord::new(6, 4),
+                entry_dir: Direction::EAST,
+                circle_dir: CircleDir::Left,
+            })
+        );
         assert!(prev_e.existing_targets.contains(&NavTarget::Beacon(0)));
+        let grid_e = build_radar_cells(&state, Some('e'), &prev_e);
+        assert_eq!(grid_e[4][4].chars, ['-', '-']);
+        assert_eq!(grid_e[4][4].style, CellStyle::ExistingLine);
+        assert_eq!(grid_e[4][5].chars, ['o', ' ']);
+        assert_eq!(grid_e[4][5].style, CellStyle::ExistingLine);
+        assert_eq!(grid_e[3][6].chars, ['o', ' ']);
+        assert_eq!(grid_e[3][6].style, CellStyle::ExistingLine);
+        assert_eq!(grid_e[3][5].chars, ['o', ' ']);
+        assert_eq!(grid_e[3][5].style, CellStyle::ExistingLine);
+        assert_eq!(grid_e[4][6].chars, ['*', '0']);
+        assert_eq!(grid_e[4][6].style, CellStyle::ExistingTarget);
 
-        // 5. Typing 'c' (currently circling, no delay) highlights Airport 0 in Magenta with no rays.
+        // 5. Typing 'c' (currently circling right at (4,7) heading EAST, no delay)
+        //    highlights Airport 0 and the CW orbit (4,8), (3,8), (3,7) in Magenta.
         input.clear();
         input.push_char('c');
         let prev_c = command_preview(&state, &input, cursor, false, opts_on);
         assert!(prev_c.existing_rays.is_empty());
+        assert_eq!(
+            prev_c.existing_circle,
+            Some(PreviewCircle {
+                origin: Coord::new(4, 7),
+                entry_dir: Direction::EAST,
+                circle_dir: CircleDir::Right,
+            })
+        );
         let grid_c = build_radar_cells(&state, Some('c'), &prev_c);
         assert_eq!(grid_c[6][3].style, CellStyle::ExistingTarget);
+        assert_eq!(grid_c[8][4].chars, ['o', ' ']);
+        assert_eq!(grid_c[8][4].style, CellStyle::ExistingLine);
+        assert_eq!(grid_c[8][3].chars, ['o', ' ']);
+        assert_eq!(grid_c[8][3].style, CellStyle::ExistingLine);
+        assert_eq!(grid_c[7][3].chars, ['o', ' ']);
+        assert_eq!(grid_c[7][3].style, CellStyle::ExistingLine);
+        assert_eq!(grid_c[7][4].style, CellStyle::PlaneSelected);
 
         // 6. Typing ground plane 'd' highlights Exit 3 and NORTH takeoff ray in Magenta;
         //    even typing a turn command on a ground plane stays in Magenta existing-only mode.
@@ -3158,7 +3262,8 @@ mod tests {
         assert_eq!(grid_del[3][6].chars, ['|', ' ']);
         assert_eq!(grid_del[3][6].style, CellStyle::PreviewLine);
 
-        // 6. Delayed circle ('ac@b0'): approach leg Magenta, beacon *0 bright Red, no active ray.
+        // 6. Delayed circle ('ac@b0'): approach leg Magenta, beacon *0 bright Red,
+        //    no active ray, and bright Red CW orbit around *0: (6,5), (5,5), (5,4).
         input.clear();
         for ch in ['a', 'c', '@', 'b', '0'] {
             input.push_char(ch);
@@ -3167,6 +3272,24 @@ mod tests {
         assert!(prev_circ.active_ray.is_none());
         assert_eq!(prev_circ.active_delay_beacon, Some(0));
         assert_eq!(prev_circ.existing_rays.len(), 1);
+        assert_eq!(
+            prev_circ.active_circle,
+            Some(PreviewCircle {
+                origin: Coord::new(6, 4),
+                entry_dir: Direction::EAST,
+                circle_dir: CircleDir::Right,
+            })
+        );
+        let grid_circ = build_radar_cells(&state, Some('a'), &prev_circ);
+        assert_eq!(grid_circ[4][4].chars, ['-', '-']);
+        assert_eq!(grid_circ[4][4].style, CellStyle::ExistingLine);
+        assert_eq!(grid_circ[4][5].chars, ['o', ' ']);
+        assert_eq!(grid_circ[4][5].style, CellStyle::PreviewLine);
+        assert_eq!(grid_circ[5][6].chars, ['o', ' ']);
+        assert_eq!(grid_circ[5][6].style, CellStyle::PreviewLine);
+        assert_eq!(grid_circ[5][5].chars, ['o', ' ']);
+        assert_eq!(grid_circ[5][5].style, CellStyle::PreviewLine);
+        assert_eq!(grid_circ[4][6].style, CellStyle::PreviewTarget);
 
         // 7. Nonexistent target ('atte9') and nonexistent delayed beacon ('atte2@b9') degrade cleanly.
         input.clear();
@@ -3251,5 +3374,209 @@ mod tests {
         state.game_over = Some(GameOverReason::OutOfFuel { plane: 'a' });
         let out_over = render(&state, &input, cursor, false, opts_on);
         assert!(!out_over.contains(&styled_radar_token(CellStyle::PreviewTarget, "2-")));
+    }
+
+    #[test]
+    fn command_preview_highlights_circling_orbits_and_matches_simulation() {
+        let map_src = "\
+            update = 5; newplane = 5; width = 12; height = 10;\n\
+            exit: (0 4 d) (11 4 a) (5 0 x) (5 9 w);\n\
+            beacon: (6 4) (8 2);\n\
+            airport: (9 7 w);\n";
+        let map = parse_map("preview_circle", map_src).unwrap();
+        let cursor = BeaconCursor::new(&map);
+        let opts_on = UiOptions {
+            highlight_commands: true,
+        };
+
+        // 1. Immediate circle ('ac', 'acl', 'acr') flips sides live and reverts on Backspace.
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+        let mut plane_a = make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(4, 4),
+            7,
+            40,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        );
+        plane_a.dir = Direction::NORTH_EAST;
+        state.airborne.push(plane_a);
+
+        let mut input = CommandInput::new();
+        input.push_char('a');
+        input.push_char('c');
+        let prev_default = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(
+            prev_default.active_circle,
+            Some(PreviewCircle {
+                origin: Coord::new(4, 4),
+                entry_dir: Direction::NORTH_EAST,
+                circle_dir: CircleDir::Right,
+            })
+        );
+        let grid_cw = build_radar_cells(&state, Some('a'), &prev_default);
+        // Diagonal CW diamond from (4,4) facing NE: (5,5), (4,6), (3,5).
+        for (x, y) in [(5, 5), (4, 6), (3, 5)] {
+            assert_eq!(grid_cw[y][x].chars, ['o', ' ']);
+            assert_eq!(grid_cw[y][x].style, CellStyle::PreviewLine);
+        }
+        assert_eq!(grid_cw[5][4].style, CellStyle::EmptyDot); // Center of diamond untouched
+
+        // Typing 'l' flips to CCW diamond: (3,3), (2,4), (3,5).
+        input.push_char('l');
+        let prev_ccw = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(prev_ccw.active_circle.unwrap().circle_dir, CircleDir::Left);
+        let grid_ccw = build_radar_cells(&state, Some('a'), &prev_ccw);
+        for (x, y) in [(3, 3), (2, 4), (3, 5)] {
+            assert_eq!(grid_ccw[y][x].chars, ['o', ' ']);
+            assert_eq!(grid_ccw[y][x].style, CellStyle::PreviewLine);
+        }
+        assert_eq!(grid_ccw[5][5].style, CellStyle::EmptyDot);
+
+        // Backspace back to 'ac' restores CW; backspacing 'c' restores existing Magenta NE ray.
+        input.backspace();
+        assert_eq!(
+            command_preview(&state, &input, cursor, false, opts_on),
+            prev_default
+        );
+        input.backspace();
+        let prev_existing = command_preview(&state, &input, cursor, false, opts_on);
+        assert!(prev_existing.active_circle.is_none());
+        assert_eq!(prev_existing.existing_rays.len(), 1);
+        assert_eq!(prev_existing.existing_rays[0].dir, Direction::NORTH_EAST);
+
+        // Nonexistent delayed beacon ('ac@b9') degrades cleanly with no active circle.
+        for ch in ['c', '@', 'b', '9'] {
+            input.push_char(ch);
+        }
+        let prev_bad = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(prev_bad.active_delay_beacon, None);
+        assert_eq!(prev_bad.active_circle, None);
+
+        // 2. Border clipping: circling into the border stops at the boundary without drawing unreachable cells.
+        let mut border_state = GameState::new_empty(map.clone(), Rng::from_seed(2));
+        let mut edge_plane = make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(2, 5),
+            7,
+            40,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        );
+        edge_plane.dir = Direction::NORTH_EAST;
+        border_state.airborne.push(edge_plane);
+        let mut edge_input = CommandInput::new();
+        for ch in ['a', 'c', 'l'] {
+            edge_input.push_char(ch);
+        }
+        // CCW from (2,5) NE: step 1 -> (1,4) inside, step 2 -> (0,5) border (stops!), step 3 -> (1,6) NOT drawn.
+        let edge_prev = command_preview(&border_state, &edge_input, cursor, false, opts_on);
+        let edge_grid = build_radar_cells(&border_state, Some('a'), &edge_prev);
+        assert_eq!(edge_grid[4][1].chars, ['o', ' ']);
+        assert_eq!(edge_grid[4][1].style, CellStyle::PreviewLine);
+        assert_eq!(edge_grid[5][0].style, CellStyle::Border); // Border preserved
+        assert_eq!(edge_grid[6][1].style, CellStyle::EmptyDot); // Unreachable post-border cell not drawn
+
+        // 3. Exact simulation parity: previewed 'o ' cells match the exact 3 cells visited by GameState::step()
+        //    for both cardinal & diagonal headings and both Left & Right circle directions.
+        for heading in [Direction::EAST, Direction::NORTH_EAST] {
+            for circle_dir in [CircleDir::Left, CircleDir::Right] {
+                let mut sim = GameState::new_empty(map.clone(), Rng::from_seed(3));
+                let mut p = make_plane(
+                    0,
+                    PlaneKind::Jet,
+                    PlaneStatus::Marked,
+                    Coord::new(5, 5),
+                    7,
+                    40,
+                    Destination::Exit(0),
+                    Destination::Exit(1),
+                    false,
+                );
+                p.dir = heading;
+                sim.airborne.push(p);
+
+                let mut ci = CommandInput::new();
+                ci.push_char('a');
+                ci.push_char('c');
+                ci.push_char(match circle_dir {
+                    CircleDir::Left => 'l',
+                    CircleDir::Right => 'r',
+                });
+                let prev = command_preview(&sim, &ci, cursor, false, opts_on);
+                let grid = build_radar_cells(&sim, Some('a'), &prev);
+                let mut previewed: Vec<Coord> = Vec::new();
+                for (y, row) in grid.iter().enumerate() {
+                    for (x, cell) in row.iter().enumerate() {
+                        if cell.style == CellStyle::PreviewLine && cell.chars == ['o', ' '] {
+                            previewed.push(Coord::new(x as i32, y as i32));
+                        }
+                    }
+                }
+
+                sim.apply_command(
+                    'a',
+                    PlaneCommand::Circle {
+                        dir: circle_dir,
+                        at_beacon: None,
+                    },
+                )
+                .unwrap();
+                let mut visited: Vec<Coord> = Vec::new();
+                for _ in 0..3 {
+                    sim.step();
+                    visited.push(sim.find_plane('a').unwrap().pos);
+                }
+                sim.step();
+                assert_eq!(sim.find_plane('a').unwrap().pos, Coord::new(5, 5));
+
+                previewed.sort_by_key(|c| (c.x, c.y));
+                visited.sort_by_key(|c| (c.x, c.y));
+                assert_eq!(previewed, visited);
+            }
+        }
+
+        // 4. ANSI output check for bright Red active circle and Magenta existing circle.
+        let tick_interval = Duration::from_secs(5);
+        let last_tick = Instant::now();
+        let render = |st: &GameState, inp: &CommandInput, opts: UiOptions| -> String {
+            let mut buf = Vec::new();
+            draw_screen_with_size(
+                &mut buf,
+                80,
+                24,
+                st,
+                inp,
+                cursor,
+                false,
+                "Ready",
+                tick_interval,
+                last_tick,
+                opts,
+            )
+            .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+
+        input.clear();
+        for ch in ['a', 'c', 'l'] {
+            input.push_char(ch);
+        }
+        let out_active = render(&state, &input, opts_on);
+        assert!(out_active.contains(&styled_radar_token(CellStyle::PreviewLine, "o ")));
+        let out_off = render(&state, &input, UiOptions::default());
+        assert!(!out_off.contains(&styled_radar_token(CellStyle::PreviewLine, "o ")));
+
+        state.airborne[0].heading_cmd = HeadingCommand::Circle(CircleDir::Left);
+        input.clear();
+        input.push_char('a');
+        let out_existing = render(&state, &input, opts_on);
+        assert!(out_existing.contains(&styled_radar_token(CellStyle::ExistingLine, "o ")));
     }
 }
