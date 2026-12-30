@@ -606,6 +606,7 @@ fn handle_key<W: Write>(
                 step_with_notifications(state, last_status);
                 *last_tick = Instant::now();
             }
+            SubmitOutcome::Cleared => {}
             SubmitOutcome::Command { plane, command } => {
                 let text = input.display_text();
                 match state.apply_command(plane, command) {
@@ -1381,6 +1382,123 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("No plane 'z'"));
+
+        // Pressing Enter while a command error is displayed clears the error and buffer without ticking.
+        let clock_before = state.clock;
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.error_message.is_none());
+        assert!(input.is_empty());
+        assert_eq!(state.clock, clock_before);
+    }
+
+    #[test]
+    fn enter_clears_incomplete_and_empty_prompt_errors_without_ticking() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(7));
+        let mut input = CommandInput::new();
+        let mut cursor = BeaconCursor::new(&state.map);
+        let mut confirm_quit = false;
+        let mut last_status = String::from("init");
+        let mut last_tick = Instant::now();
+        let mut buf: Vec<u8> = Vec::new();
+
+        // 1. Incomplete command error: Enter sets error, second Enter clears error and buffer.
+        for ch in ['a', 'a'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut buf,
+            )
+            .unwrap();
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.error_message.is_some());
+        assert_eq!(input.display_text(), "a: altitude ");
+        assert_eq!(state.clock, 0);
+
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.error_message.is_none());
+        assert!(input.is_empty());
+        assert_eq!(state.clock, 0);
+
+        // 2. Empty-prompt error (e.g. '*' with 0 beacon credits): Enter clears error without fast-forwarding.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.error_message.is_some());
+        assert!(input.is_empty());
+
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input.error_message.is_none());
+        assert!(input.is_empty());
+        assert_eq!(state.clock, 0);
+
+        // Subsequent Enter on clean empty prompt fast-forwards as usual.
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(state.clock, 1);
     }
 
     #[test]

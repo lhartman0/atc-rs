@@ -40,6 +40,7 @@ struct Frame {
 /// - Typing `?` surfaces context-sensitive valid next keys.
 /// - Backspace pops the last semantic token cleanly.
 /// - Pressing Enter on an empty buffer signals a clock fast-forward tick.
+/// - Pressing Enter while an error is displayed clears the error and buffer.
 #[derive(Debug, Clone)]
 pub struct CommandInput {
     stack: Vec<Frame>,
@@ -52,6 +53,8 @@ pub struct CommandInput {
 pub enum SubmitOutcome {
     /// Empty Enter: advance game clock immediately.
     FastForward,
+    /// Enter while an error is displayed: clear the error and command buffer.
+    Cleared,
     /// Valid syntactically complete command ready for semantic execution.
     Command { plane: char, command: PlaneCommand },
     /// Command is incomplete and cannot yet be submitted.
@@ -452,9 +455,13 @@ impl CommandInput {
 
     /// Submit the current command buffer (Enter key).
     pub fn submit(&mut self) -> SubmitOutcome {
+        if self.error_message.is_some() {
+            self.clear();
+            return SubmitOutcome::Cleared;
+        }
+
         if self.is_empty() {
             self.help_hint = None;
-            self.error_message = None;
             return SubmitOutcome::FastForward;
         }
 
@@ -488,7 +495,7 @@ impl CommandInput {
         }
         match ci.submit() {
             SubmitOutcome::Command { plane, command } => Ok((plane, command)),
-            SubmitOutcome::FastForward => Err("Empty command".to_string()),
+            SubmitOutcome::FastForward | SubmitOutcome::Cleared => Err("Empty command".to_string()),
             SubmitOutcome::Incomplete(msg) => Err(msg),
         }
     }
