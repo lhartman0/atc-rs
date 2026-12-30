@@ -14,7 +14,7 @@ A faithful Rust port of the classic BSD Games **Air Traffic Controller (`atc`)**
   - Supports all immediate (`a`, `ac`/`a+`, `ad`/`a-`, `m`, `i`, `u`) and delayable (`c`, `cl`, `cr`, `t<dir>`, `tl`/`t-`, `tr`/`t+`, `tL`, `tR`, `tt[abe*]`) commands plus beacon delays (`abN` / `@bN`).
   - Live `?` context-sensitive help, token-level `Backspace`, empty `Enter` fast-forward, and `Ctrl-L` redraw.
 - **Earned live beacons**: Earn beacon credits on an exponential curve (`3, 9, 21, 45, ...` safe planes), then press `*` or `Tab` to place new beacons live on the radar with arrow/`hjkl` keys or mouse click (up to 10 total beacons `*0`–`*9`). High scores from runs with placed beacons are tagged (e.g., `default+2b`).
-- **Auto-marking on new flight commands**: In default mode, unmarked and ignored planes automatically re-mark when given a non-delayed altitude or turn command that changes their flight plan (delayed `@bN` commands and circling do not auto-mark).
+- **Auto-marking on new flight commands**: In default mode, unmarked and ignored planes automatically re-mark when given a non-delayed altitude, turn, or circle command that changes their flight plan (delayed `@bN` commands do not auto-mark).
 - **Active-command plane highlighting**: In default mode, typing a plane letter highlights the targeted plane on the radar (yellow background, elevated above overlapping planes) and in the info pane (bold yellow, including ground planes) until the command is submitted or cleared. Pass `-c` (`--classic`) to disable earned live beacons, command auto-marking, and active-command plane highlighting and play with original BSD rules.
 - **Opt-in flight-path & target highlighting (`-H` / `--highlight`)**: Off by default. When enabled, typing a plane letter highlights its existing destination, current/planned heading ray or circling orbit, and any queued delayed beacon/maneuver in magenta; typing a turn (`t<dir>`, `tl`/`tr`/`tL`/`tR`, `tt[abe*]<n>`), circle (`c`/`cl`/`cr`), or delayed beacon (`@b<n>`) highlights the new projected path/orbit and typed target(s) in bright red behind planes, beacons, and airports.
 - **Classic CLI options** (`-u`/`-?`, `-l`, `-s`/`-t`, `-p`, `-c`/`--classic`, `-H`/`--highlight`, `-g`/`-f <game>`, `-r <seed>`) and high-score tracking.
@@ -57,7 +57,7 @@ All commands begin with a plane letter (`a`–`z`, case-insensitive).
 | `tt[abe*]<n>` | Turn towards airport / beacon / exit `#n` |
 | `c` / `cl` / `cr` | Circle (clockwise by default, or left/right) |
 | `ab<n>` / `@b<n>` | Append to any turn/circle to execute upon reaching beacon `#n` |
-| `m` / `i` / `u` | Mark / Ignore / Unmark plane (auto-marks on new altitude/turn unless `-c`) |
+| `m` / `i` / `u` | Mark / Ignore / Unmark plane (auto-marks on new altitude/turn/circle unless `-c`) |
 | `*` / `Tab` (empty) | Enter live beacon-placement mode (arrows/`hjkl`/click, `Enter` place, `Esc` cancel) |
 | `?` | Show valid next keys |
 | `Enter` (empty) | Advance clock immediately (fast-forward) |

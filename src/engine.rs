@@ -612,8 +612,9 @@ impl GameState {
     /// Apply a validated command to the specified plane.
     ///
     /// Outside `--classic` mode, airborne `Unmarked` and `Ignored` planes are automatically
-    /// re-marked when a non-delayed altitude or turn command changes their flight plan
-    /// (target altitude, effective heading, stopping a circle, or cancelling a delayed command).
+    /// re-marked when a non-delayed altitude, turn, or circle command changes their flight plan
+    /// (target altitude, effective heading, starting/reversing/stopping a circle, or cancelling
+    /// a delayed command).
     pub fn apply_command(
         &mut self,
         plane_letter: char,
@@ -764,11 +765,12 @@ impl GameState {
                         action,
                     });
                 } else {
-                    let is_turn = !matches!(cmd, PlaneCommand::Circle { .. });
-                    let heading_changed = p.delayed.is_some()
-                        || matches!(p.heading_cmd, HeadingCommand::Circle(_))
-                        || action != HeadingCommand::TurnTo(p.planned_heading());
-                    if auto_mark && is_turn && heading_changed {
+                    let current_heading = match p.heading_cmd {
+                        HeadingCommand::Circle(dir) => HeadingCommand::Circle(dir),
+                        _ => HeadingCommand::TurnTo(p.planned_heading()),
+                    };
+                    let heading_changed = p.delayed.is_some() || action != current_heading;
+                    if auto_mark && heading_changed {
                         p.status = PlaneStatus::Marked;
                     }
                     p.delayed = None;

@@ -1749,7 +1749,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
 }
 
 #[test]
-fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_and_turn_changes() {
+fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_changes() {
     let map = load_builtin_map("default").unwrap().unwrap();
 
     for (status_cmd, expected_dimmed) in [
@@ -1844,7 +1844,8 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_and_turn_changes() {
             .unwrap();
         assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
 
-        // Stopping a Circle with a same-heading TurnTo marks the plane.
+        // Immediate Circle(Right) from straight/turn flight marks the plane.
+        state.apply_command('a', status_cmd.clone()).unwrap();
         state
             .apply_command(
                 'a',
@@ -1854,6 +1855,22 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_and_turn_changes() {
                 },
             )
             .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Reversing an active Circle(Right) to Circle(Left) marks the plane.
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Left,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Stopping a Circle with a same-heading TurnTo marks the plane.
         state.apply_command('a', status_cmd.clone()).unwrap();
         state
             .apply_command(
@@ -1889,11 +1906,35 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_and_turn_changes() {
             .unwrap();
         assert!(state.find_plane('a').unwrap().delayed.is_none());
         assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
+
+        // Cancelling a pending delayed @b0 command with an immediate Circle marks the plane.
+        state.airborne[0].heading_cmd = HeadingCommand::Maintain;
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Right,
+                    at_beacon: Some(0),
+                },
+            )
+            .unwrap();
+        state.apply_command('a', status_cmd.clone()).unwrap();
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Right,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert!(state.find_plane('a').unwrap().delayed.is_none());
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Marked);
     }
 }
 
 #[test]
-fn default_mode_does_not_auto_mark_on_noops_circle_delayed_or_errors() {
+fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
     let map = load_builtin_map("default").unwrap().unwrap();
 
     for (status_cmd, expected_dimmed) in [
@@ -1960,7 +2001,8 @@ fn default_mode_does_not_auto_mark_on_noops_circle_delayed_or_errors() {
             .unwrap();
         assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
 
-        // Immediate Circle commands never auto-mark.
+        // Redundant same-direction Circle while already circling that direction with no delay.
+        state.airborne[0].heading_cmd = HeadingCommand::Circle(CircleDir::Right);
         state
             .apply_command(
                 'a',
@@ -1971,6 +2013,7 @@ fn default_mode_does_not_auto_mark_on_noops_circle_delayed_or_errors() {
             )
             .unwrap();
         assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+        state.airborne[0].heading_cmd = HeadingCommand::Circle(CircleDir::Left);
         state
             .apply_command(
                 'a',
@@ -2082,7 +2125,7 @@ fn delayed_beacon_command_keeps_ignored_plane_ignored_on_execution() {
 }
 
 #[test]
-fn classic_mode_does_not_auto_mark_on_altitude_or_turn_commands() {
+fn classic_mode_does_not_auto_mark_on_altitude_turn_or_circle_commands() {
     let map = load_builtin_map("default").unwrap().unwrap();
 
     for (status_cmd, expected_dimmed) in [
@@ -2141,6 +2184,28 @@ fn classic_mode_does_not_auto_mark_on_altitude_or_turn_commands() {
                 'a',
                 PlaneCommand::TurnTowards {
                     target: NavTarget::Exit(0),
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Right,
+                    at_beacon: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.find_plane('a').unwrap().status, expected_dimmed);
+
+        state
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Left,
                     at_beacon: None,
                 },
             )
