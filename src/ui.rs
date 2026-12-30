@@ -103,6 +103,9 @@ pub struct UiOptions {
     pub highlight_commands: bool,
 }
 
+/// 256-color light brown / tan (`#d7af87`) used for `-H` touchdown cells and landing airports.
+const TOUCHDOWN_COLOR: Color = Color::AnsiValue(180);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CellStyle {
     Border,
@@ -110,6 +113,7 @@ enum CellStyle {
     Line,
     ExistingLine,
     PreviewLine,
+    Touchdown,
     Exit,
     Beacon,
     Airport,
@@ -149,7 +153,7 @@ struct PreviewRay {
     /// Optional exclusive stop coordinate (used for approach legs ending at a delayed beacon).
     stop_at: Option<Coord>,
     /// Optional movement steps until touchdown (altitude 0), inclusive.
-    /// When set, the ray stops after `touchdown_steps` cells and marks that final cell with `'x'`.
+    /// When set, the ray stops after `touchdown_steps` cells and marks that final cell with `"><"`.
     touchdown_steps: Option<usize>,
 }
 
@@ -468,7 +472,7 @@ fn draw_preview_ray(
     grid: &mut [Vec<RadarCell>],
     map: &AirspaceMap,
     ray: PreviewRay,
-    style: CellStyle,
+    line_style: CellStyle,
 ) {
     if ray.touchdown_steps == Some(0) {
         return;
@@ -486,11 +490,11 @@ fn draw_preview_ray(
         let x = cur.x as usize;
         let y = cur.y as usize;
         if ray.touchdown_steps == Some(step) {
-            grid[y][x] = RadarCell::new('x', ' ', style);
+            grid[y][x] = RadarCell::new('>', '<', CellStyle::Touchdown);
             break;
         }
         let (ch0, ch1) = dir_line_chars(cur_dir);
-        grid[y][x] = RadarCell::new(ch0, ch1, style);
+        grid[y][x] = RadarCell::new(ch0, ch1, line_style);
         step += 1;
     }
 }
@@ -499,7 +503,7 @@ fn draw_preview_circle(
     grid: &mut [Vec<RadarCell>],
     map: &AirspaceMap,
     circle: PreviewCircle,
-    style: CellStyle,
+    line_style: CellStyle,
 ) {
     if circle.touchdown_steps == Some(0) {
         return;
@@ -522,12 +526,11 @@ fn draw_preview_circle(
         }
         let x = cur.x as usize;
         let y = cur.y as usize;
-        let ch = if circle.touchdown_steps == Some(step) {
-            'x'
+        if circle.touchdown_steps == Some(step) {
+            grid[y][x] = RadarCell::new('>', '<', CellStyle::Touchdown);
         } else {
-            'o'
-        };
-        grid[y][x] = RadarCell::new(ch, ' ', style);
+            grid[y][x] = RadarCell::new('o', ' ', line_style);
+        }
     }
 }
 
@@ -648,7 +651,9 @@ fn build_radar_cells(
         let digit = char::from_digit(idx as u32, 10).unwrap_or('?');
         let x = airport.pos.x as usize;
         let y = airport.pos.y as usize;
-        let style = if preview.active_target == Some(NavTarget::Airport(idx)) {
+        let style = if grid[y][x].style == CellStyle::Touchdown {
+            CellStyle::Touchdown
+        } else if preview.active_target == Some(NavTarget::Airport(idx)) {
             CellStyle::PreviewTarget
         } else if preview.existing_targets.contains(&NavTarget::Airport(idx)) {
             CellStyle::ExistingTarget
@@ -1207,6 +1212,14 @@ fn draw_screen_with_size<W: Write>(
                 }
                 CellStyle::PreviewLine => {
                     queue!(out, SetForegroundColor(Color::Red))?;
+                }
+                CellStyle::Touchdown => {
+                    queue!(
+                        out,
+                        SetAttribute(Attribute::Reverse),
+                        SetAttribute(Attribute::Bold),
+                        SetForegroundColor(TOUCHDOWN_COLOR)
+                    )?;
                 }
                 CellStyle::Exit => {
                     queue!(
@@ -2778,6 +2791,15 @@ mod tests {
             CellStyle::PreviewLine => {
                 queue!(buf, SetForegroundColor(Color::Red)).unwrap();
             }
+            CellStyle::Touchdown => {
+                queue!(
+                    buf,
+                    SetAttribute(Attribute::Reverse),
+                    SetAttribute(Attribute::Bold),
+                    SetForegroundColor(TOUCHDOWN_COLOR)
+                )
+                .unwrap();
+            }
             CellStyle::ExistingTarget => {
                 queue!(
                     buf,
@@ -3932,11 +3954,11 @@ mod tests {
         let grid_180 = build_radar_cells(&state, Some('a'), &prev_180);
         assert_eq!(grid_180[6][5].chars, ['|', ' ']);
         assert_eq!(grid_180[6][5].style, CellStyle::PreviewLine);
-        for x in 1..=4 {
-            assert_eq!(grid_180[6][x].chars, ['-', '-']);
-            assert_eq!(grid_180[6][x].style, CellStyle::PreviewLine);
+        for (row6, row5) in grid_180[6][1..=4].iter().zip(&grid_180[5][1..=4]) {
+            assert_eq!(row6.chars, ['-', '-']);
+            assert_eq!(row6.style, CellStyle::PreviewLine);
             // Row 5 straight behind the plane must NOT be highlighted.
-            assert_eq!(grid_180[5][x].style, CellStyle::EmptyDot);
+            assert_eq!(row5.style, CellStyle::EmptyDot);
         }
 
         // 135° CW: EAST -> SOUTH_WEST steps SOUTH to (5,6) '| ', then SW (4,7), (3,8), (2,9), (1,10) '/ '.
@@ -4190,8 +4212,8 @@ mod tests {
             p
         };
 
-        // 1. Exact landing (alt = 3, target = 0): (4,4) and (5,4) '--', (6,4) Airport '>0' covers 'x',
-        //    and (7,4) beyond airport is untouched EmptyDot.
+        // 1. Exact landing (alt = 3, target = 0): (4,4) and (5,4) '--', (6,4) Airport '>0' highlights
+        //    in light brown Touchdown style, and (7,4) beyond airport is untouched EmptyDot.
         let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
         state.airborne.push(make_a(3, 0));
         let mut input = CommandInput::new();
@@ -4204,32 +4226,34 @@ mod tests {
         assert_eq!(grid_exact[4][5].chars, ['-', '-']);
         assert_eq!(grid_exact[4][5].style, CellStyle::ExistingLine);
         assert_eq!(grid_exact[4][6].chars, ['>', '0']);
-        assert_eq!(grid_exact[4][6].style, CellStyle::ExistingTarget);
+        assert_eq!(grid_exact[4][6].style, CellStyle::Touchdown);
         assert_eq!(grid_exact[4][7].style, CellStyle::EmptyDot);
 
-        // 2. One cell short (alt = 2, target = 0): (4,4) '--', (5,4) 'x ' right before Airport '>0'.
+        // 2. One cell short (alt = 2, target = 0): (4,4) '--', (5,4) '><' right before Airport '>0'.
         state.airborne[0] = make_a(2, 0);
         let prev_short = command_preview(&state, &input, cursor, false, opts_on);
         let grid_short = build_radar_cells(&state, Some('a'), &prev_short);
         assert_eq!(grid_short[4][4].chars, ['-', '-']);
         assert_eq!(grid_short[4][4].style, CellStyle::ExistingLine);
-        assert_eq!(grid_short[4][5].chars, ['x', ' ']);
-        assert_eq!(grid_short[4][5].style, CellStyle::ExistingLine);
+        assert_eq!(grid_short[4][5].chars, ['>', '<']);
+        assert_eq!(grid_short[4][5].style, CellStyle::Touchdown);
         assert_eq!(grid_short[4][6].chars, ['>', '0']);
+        assert_eq!(grid_short[4][6].style, CellStyle::ExistingTarget);
         assert_eq!(grid_short[4][7].style, CellStyle::EmptyDot);
 
-        // 3. One cell past (alt = 4, target = 0): passes under Airport '>0' and marks 'x ' at (7,4), (8,4) empty.
+        // 3. One cell past (alt = 4, target = 0): passes under Airport '>0' and marks '><' at (7,4), (8,4) empty.
         state.airborne[0] = make_a(4, 0);
         let prev_past = command_preview(&state, &input, cursor, false, opts_on);
         let grid_past = build_radar_cells(&state, Some('a'), &prev_past);
         assert_eq!(grid_past[4][4].chars, ['-', '-']);
         assert_eq!(grid_past[4][5].chars, ['-', '-']);
         assert_eq!(grid_past[4][6].chars, ['>', '0']);
-        assert_eq!(grid_past[4][7].chars, ['x', ' ']);
-        assert_eq!(grid_past[4][7].style, CellStyle::ExistingLine);
+        assert_eq!(grid_past[4][6].style, CellStyle::ExistingTarget);
+        assert_eq!(grid_past[4][7].chars, ['>', '<']);
+        assert_eq!(grid_past[4][7].style, CellStyle::Touchdown);
         assert_eq!(grid_past[4][8].style, CellStyle::EmptyDot);
 
-        // 4. Descending to a non-zero altitude (alt = 4, target = 1): full ray to border, no 'x'.
+        // 4. Descending to a non-zero altitude (alt = 4, target = 1): full ray to border, no '><'.
         state.airborne[0] = make_a(4, 1);
         let prev_nonzero = command_preview(&state, &input, cursor, false, opts_on);
         assert_eq!(prev_nonzero.existing_rays[0].touchdown_steps, None);
@@ -4239,8 +4263,8 @@ mod tests {
         assert_eq!(grid_nonzero[4][10].style, CellStyle::ExistingLine);
 
         // 5. Live altitude preview while typing:
-        //    Level plane (alt = 2, target = 2) -> 'aa0' shortens to (5,4) 'x '; Backspace restores full ray;
-        //    'aad2' also shortens to (5,4) 'x '; invalid 'aad3' leaves full ray untouched.
+        //    Level plane (alt = 2, target = 2) -> 'aa0' shortens to (5,4) '><'; Backspace restores full ray;
+        //    'aad2' also shortens to (5,4) '><'; invalid 'aad3' leaves full ray untouched.
         state.airborne[0] = make_a(2, 2);
         input.clear();
         for ch in ['a', 'a', '0'] {
@@ -4249,7 +4273,8 @@ mod tests {
         let prev_aa0 = command_preview(&state, &input, cursor, false, opts_on);
         assert_eq!(prev_aa0.existing_rays[0].touchdown_steps, Some(2));
         let grid_aa0 = build_radar_cells(&state, Some('a'), &prev_aa0);
-        assert_eq!(grid_aa0[4][5].chars, ['x', ' ']);
+        assert_eq!(grid_aa0[4][5].chars, ['>', '<']);
+        assert_eq!(grid_aa0[4][5].style, CellStyle::Touchdown);
         assert_eq!(grid_aa0[4][7].style, CellStyle::EmptyDot);
 
         input.backspace(); // Back to 'aa' -> restores full ray.
@@ -4304,12 +4329,13 @@ mod tests {
         let grid_turn = build_radar_cells(&state, Some('a'), &prev_turn);
         assert_eq!(grid_turn[5][3].chars, ['|', ' ']);
         assert_eq!(grid_turn[5][3].style, CellStyle::PreviewLine);
-        assert_eq!(grid_turn[6][3].chars, ['x', ' ']);
-        assert_eq!(grid_turn[6][3].style, CellStyle::PreviewLine);
+        assert_eq!(grid_turn[6][3].chars, ['>', '<']);
+        assert_eq!(grid_turn[6][3].style, CellStyle::Touchdown);
         assert_eq!(grid_turn[7][3].chars, ['v', '1']);
+        assert_eq!(grid_turn[7][3].style, CellStyle::Airport);
         assert_eq!(grid_turn[8][3].style, CellStyle::EmptyDot);
 
-        // At alt = 3 heading SOUTH toward Airport 1 at (3, 7), 'atta1' ends cleanly at Airport 1.
+        // At alt = 3 heading SOUTH toward Airport 1 at (3, 7), 'atta1' ends at Airport 1 in Touchdown style.
         state.airborne[0] = make_a(3, 0);
         input.clear();
         for ch in ['a', 't', 't', 'a', '1'] {
@@ -4319,11 +4345,12 @@ mod tests {
         let grid_tt = build_radar_cells(&state, Some('a'), &prev_tt);
         assert_eq!(grid_tt[5][3].style, CellStyle::PreviewLine);
         assert_eq!(grid_tt[6][3].style, CellStyle::PreviewLine);
-        assert_eq!(grid_tt[7][3].style, CellStyle::PreviewTarget);
+        assert_eq!(grid_tt[7][3].chars, ['v', '1']);
+        assert_eq!(grid_tt[7][3].style, CellStyle::Touchdown);
         assert_eq!(grid_tt[8][3].style, CellStyle::EmptyDot);
 
         // 180° turn ('ata' WEST from EAST at (5, 4), alt = 3, target = 0):
-        // step 1 = SOUTH (5, 5) '| ', step 2 = WEST (4, 5) '--', step 3 = WEST (3, 5) 'x ', (2, 5) empty.
+        // step 1 = SOUTH (5, 5) '| ', step 2 = WEST (4, 5) '--', step 3 = WEST (3, 5) '><', (2, 5) empty.
         state.airborne[0] = make_a(3, 0);
         state.airborne[0].pos = Coord::new(5, 4);
         input.clear();
@@ -4336,8 +4363,8 @@ mod tests {
         assert_eq!(grid_180[5][5].style, CellStyle::PreviewLine);
         assert_eq!(grid_180[5][4].chars, ['-', '-']);
         assert_eq!(grid_180[5][4].style, CellStyle::PreviewLine);
-        assert_eq!(grid_180[5][3].chars, ['x', ' ']);
-        assert_eq!(grid_180[5][3].style, CellStyle::PreviewLine);
+        assert_eq!(grid_180[5][3].chars, ['>', '<']);
+        assert_eq!(grid_180[5][3].style, CellStyle::Touchdown);
         assert_eq!(grid_180[5][2].style, CellStyle::EmptyDot);
 
         let mut sim_180 = GameState::new_empty(map.clone(), Rng::from_seed(9));
@@ -4357,7 +4384,7 @@ mod tests {
         assert!(sim_180.is_over());
         assert_eq!(sim_180.find_plane('a').unwrap().pos, Coord::new(3, 5));
 
-        // 8. ANSI check: renders Magenta and bright Red 'x ' tokens when -H is enabled, omitted when off.
+        // 8. ANSI check: renders light brown '><' and landing airport '>0' when -H is enabled, omitted when off.
         let tick_interval = Duration::from_secs(5);
         let last_tick = Instant::now();
         let render = |st: &GameState, inp: &CommandInput, opts: UiOptions| -> String {
@@ -4382,16 +4409,27 @@ mod tests {
         state.airborne[0] = make_a(2, 0);
         input.clear();
         input.push_char('a');
-        let out_mag = render(&state, &input, opts_on);
-        assert!(out_mag.contains(&styled_radar_token(CellStyle::ExistingLine, "x ")));
+        let out_short = render(&state, &input, opts_on);
+        assert!(out_short.contains(&styled_radar_token(CellStyle::Touchdown, "><")));
+        assert!(out_short.contains(&styled_radar_token(CellStyle::ExistingTarget, ">0")));
         let out_off = render(&state, &input, UiOptions::default());
-        assert!(!out_off.contains(&styled_radar_token(CellStyle::ExistingLine, "x ")));
+        assert!(!out_off.contains(&styled_radar_token(CellStyle::Touchdown, "><")));
 
         for ch in ['t', 'x'] {
             input.push_char(ch);
         }
-        let out_red = render(&state, &input, opts_on);
-        assert!(out_red.contains(&styled_radar_token(CellStyle::PreviewLine, "x ")));
+        let out_turn = render(&state, &input, opts_on);
+        assert!(out_turn.contains(&styled_radar_token(CellStyle::Touchdown, "><")));
+
+        // Exact landing on Airport 0 colors '>0' in light brown Touchdown style (and not when -H is off).
+        state.airborne[0] = make_a(3, 0);
+        input.clear();
+        input.push_char('a');
+        let out_land = render(&state, &input, opts_on);
+        assert!(out_land.contains(&styled_radar_token(CellStyle::Touchdown, ">0")));
+        assert!(!out_land.contains(&styled_radar_token(CellStyle::Touchdown, "><")));
+        let out_land_off = render(&state, &input, UiOptions::default());
+        assert!(!out_land_off.contains(&styled_radar_token(CellStyle::Touchdown, ">0")));
     }
 
     #[test]
@@ -4443,7 +4481,8 @@ mod tests {
         assert_eq!(grid[4][6].chars, ['*', '0']);
         assert_eq!(grid[3][6].chars, ['|', ' ']);
         assert_eq!(grid[3][6].style, CellStyle::ExistingLine);
-        assert_eq!(grid[2][6].chars, ['^', '0']); // Exact landing covered by Airport 0
+        assert_eq!(grid[2][6].chars, ['^', '0']); // Exact landing highlights Airport 0 in light brown
+        assert_eq!(grid[2][6].style, CellStyle::Touchdown);
         assert_eq!(grid[1][6].style, CellStyle::EmptyDot); // Does not extend past Airport 0
 
         // Verify simulation parity: prop plane takes 12 ticks (6 moves) and lands safely at Airport 0!
@@ -4455,13 +4494,13 @@ mod tests {
         assert_eq!(sim.safe_planes, 1);
         assert!(!sim.is_over());
 
-        //    b) alt = 5 (1 step past beacon): post-beacon ray marks 'x ' at (6,3), not extending to (6,1).
+        //    b) alt = 5 (1 step past beacon): post-beacon ray marks '><' at (6,3), not extending to (6,1).
         state.airborne[0].altitude = 5;
         let prev_5 = command_preview(&state, &input, cursor, false, opts_on);
         assert_eq!(prev_5.existing_rays[1].touchdown_steps, Some(1));
         let grid_5 = build_radar_cells(&state, Some('a'), &prev_5);
-        assert_eq!(grid_5[3][6].chars, ['x', ' ']);
-        assert_eq!(grid_5[3][6].style, CellStyle::ExistingLine);
+        assert_eq!(grid_5[3][6].chars, ['>', '<']);
+        assert_eq!(grid_5[3][6].style, CellStyle::Touchdown);
         assert_eq!(grid_5[1][6].style, CellStyle::EmptyDot);
 
         //    c) alt = 4 (== dist): touches down on beacon *0; no post-beacon ray.
@@ -4478,7 +4517,8 @@ mod tests {
         assert_eq!(prev_2.existing_rays.len(), 1);
         let grid_2 = build_radar_cells(&state, Some('a'), &prev_2);
         assert_eq!(grid_2[4][3].chars, ['-', '-']);
-        assert_eq!(grid_2[4][4].chars, ['x', ' ']);
+        assert_eq!(grid_2[4][4].chars, ['>', '<']);
+        assert_eq!(grid_2[4][4].style, CellStyle::Touchdown);
         assert_eq!(grid_2[4][5].style, CellStyle::EmptyDot);
         assert_eq!(grid_2[3][6].style, CellStyle::EmptyDot);
 
@@ -4493,17 +4533,17 @@ mod tests {
         assert_eq!(prev_act_short.active_delay_beacon, Some(0));
         assert!(prev_act_short.active_ray.is_none());
         let grid_act_short = build_radar_cells(&state, Some('a'), &prev_act_short);
-        assert_eq!(grid_act_short[4][4].chars, ['x', ' ']);
-        assert_eq!(grid_act_short[4][4].style, CellStyle::ExistingLine);
+        assert_eq!(grid_act_short[4][4].chars, ['>', '<']);
+        assert_eq!(grid_act_short[4][4].style, CellStyle::Touchdown);
         assert_eq!(grid_act_short[3][6].style, CellStyle::EmptyDot);
 
-        //    f) Active typed delayed turn ('atw@b0') with alt = 5 (> dist) draws 1-step red 'x ' at (6,3).
+        //    f) Active typed delayed turn ('atw@b0') with alt = 5 (> dist) draws 1-step '><' at (6,3).
         state.airborne[0].altitude = 5;
         let prev_act_5 = command_preview(&state, &input, cursor, false, opts_on);
         assert_eq!(prev_act_5.active_ray.unwrap().touchdown_steps, Some(1));
         let grid_act_5 = build_radar_cells(&state, Some('a'), &prev_act_5);
-        assert_eq!(grid_act_5[3][6].chars, ['x', ' ']);
-        assert_eq!(grid_act_5[3][6].style, CellStyle::PreviewLine);
+        assert_eq!(grid_act_5[3][6].chars, ['>', '<']);
+        assert_eq!(grid_act_5[3][6].style, CellStyle::Touchdown);
 
         //    g) Plane directly on top of beacon *0 (dist = 0) with existing delayed turn NORTH and alt = 1:
         //       touches down 1 step NORTH at (6,3).
@@ -4519,7 +4559,8 @@ mod tests {
         assert_eq!(prev_on_bcn.existing_rays.len(), 1);
         assert_eq!(prev_on_bcn.existing_rays[0].touchdown_steps, Some(1));
         let grid_on_bcn = build_radar_cells(&state, Some('a'), &prev_on_bcn);
-        assert_eq!(grid_on_bcn[3][6].chars, ['x', ' ']);
+        assert_eq!(grid_on_bcn[3][6].chars, ['>', '<']);
+        assert_eq!(grid_on_bcn[3][6].style, CellStyle::Touchdown);
 
         // 2. Circling while descending to 0: verify exact touchdown cell for alt = 1, 2, 3, 4, 5
         //    from (4, 6) heading EAST circling Right: step 1=(4,7), step 2=(3,7), step 3=(3,6), step 4=(4,6), step 5=(4,7).
@@ -4555,21 +4596,25 @@ mod tests {
             match alt {
                 1 => {
                     assert_eq!(crash_pos, Coord::new(4, 7));
-                    assert_eq!(cgrid[7][4].chars, ['x', ' ']);
+                    assert_eq!(cgrid[7][4].chars, ['>', '<']);
+                    assert_eq!(cgrid[7][4].style, CellStyle::Touchdown);
                     assert_eq!(cgrid[7][3].style, CellStyle::EmptyDot);
                     assert_eq!(cgrid[6][3].style, CellStyle::EmptyDot);
                 }
                 2 => {
                     assert_eq!(crash_pos, Coord::new(3, 7));
                     assert_eq!(cgrid[7][4].chars, ['o', ' ']);
-                    assert_eq!(cgrid[7][3].chars, ['x', ' ']);
+                    assert_eq!(cgrid[7][4].style, CellStyle::ExistingLine);
+                    assert_eq!(cgrid[7][3].chars, ['>', '<']);
+                    assert_eq!(cgrid[7][3].style, CellStyle::Touchdown);
                     assert_eq!(cgrid[6][3].style, CellStyle::EmptyDot);
                 }
                 3 => {
                     assert_eq!(crash_pos, Coord::new(3, 6));
                     assert_eq!(cgrid[7][4].chars, ['o', ' ']);
                     assert_eq!(cgrid[7][3].chars, ['o', ' ']);
-                    assert_eq!(cgrid[6][3].chars, ['x', ' ']);
+                    assert_eq!(cgrid[6][3].chars, ['>', '<']);
+                    assert_eq!(cgrid[6][3].style, CellStyle::Touchdown);
                 }
                 4 => {
                     assert_eq!(crash_pos, Coord::new(4, 6));
@@ -4579,7 +4624,8 @@ mod tests {
                 }
                 5 => {
                     assert_eq!(crash_pos, Coord::new(4, 7));
-                    assert_eq!(cgrid[7][4].chars, ['x', ' ']);
+                    assert_eq!(cgrid[7][4].chars, ['>', '<']);
+                    assert_eq!(cgrid[7][4].style, CellStyle::Touchdown);
                     assert_eq!(cgrid[7][3].chars, ['o', ' ']);
                     assert_eq!(cgrid[6][3].chars, ['o', ' ']);
                 }
