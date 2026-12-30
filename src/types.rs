@@ -208,9 +208,34 @@ pub enum NavTarget {
     Exit(usize),
 }
 
-/// A maneuver queued to trigger when the plane passes over a beacon.
+/// Location at which a delayed maneuver (`@b<n>` / `@a<n>`) triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DelayLocation {
+    Beacon(usize),
+    Airport(usize),
+}
+
+impl DelayLocation {
+    pub const fn to_nav_target(self) -> NavTarget {
+        match self {
+            Self::Beacon(idx) => NavTarget::Beacon(idx),
+            Self::Airport(idx) => NavTarget::Airport(idx),
+        }
+    }
+}
+
+impl fmt::Display for DelayLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Beacon(n) => write!(f, "b{}", n),
+            Self::Airport(n) => write!(f, "a{}", n),
+        }
+    }
+}
+
+/// A maneuver queued to trigger when the plane passes over a beacon or airport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelayedCommand {
-    pub beacon: usize,
+    pub location: DelayLocation,
     pub action: HeadingCommand,
 }

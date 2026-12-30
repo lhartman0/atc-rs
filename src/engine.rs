@@ -3,8 +3,8 @@ use std::fmt;
 use crate::map::{AirspaceMap, Beacon, MAX_OBJECTS};
 use crate::rng::Rng;
 use crate::types::{
-    CircleDir, Coord, DelayedCommand, Destination, Direction, HeadingCommand, NavTarget, PlaneKind,
-    PlaneStatus,
+    CircleDir, Coord, DelayLocation, DelayedCommand, Destination, Direction, HeadingCommand,
+    NavTarget, PlaneKind, PlaneStatus,
 };
 
 pub const MAX_ALTITUDE: i32 = 9;
@@ -106,7 +106,7 @@ impl Plane {
                 HeadingCommand::TurnTo(d) => format!("{}", d.degrees()),
                 HeadingCommand::Maintain => String::new(),
             };
-            return format!("{} @ b{}", act, delayed.beacon);
+            return format!("{} @ {}", act, delayed.location);
         }
 
         match self.heading_cmd {
@@ -232,20 +232,20 @@ pub enum PlaneCommand {
     Unmark,
     Circle {
         dir: CircleDir,
-        at_beacon: Option<usize>,
+        at: Option<DelayLocation>,
     },
     TurnTo {
         dir: Direction,
-        at_beacon: Option<usize>,
+        at: Option<DelayLocation>,
     },
     TurnRelative {
         clockwise: bool,
         steps: u8,
-        at_beacon: Option<usize>,
+        at: Option<DelayLocation>,
     },
     TurnTowards {
         target: NavTarget,
-        at_beacon: Option<usize>,
+        at: Option<DelayLocation>,
     },
 }
 
@@ -326,7 +326,8 @@ impl GameState {
         }
     }
 
-    /// Enable or disable classic BSD rules (disables earned live beacons and auto-marking on flight commands).
+    /// Enable or disable classic BSD rules (disables earned live beacons, auto-marking on flight
+    /// commands, and delayed airport commands).
     pub fn with_classic_mode(mut self, classic: bool) -> Self {
         self.classic_mode = classic;
         self
@@ -659,33 +660,32 @@ impl GameState {
             }
         }
 
-        // Validate optional beacon delay index and flight path first.
-        let beacon_pos = match &cmd {
-            PlaneCommand::Circle {
-                at_beacon: Some(b), ..
-            }
-            | PlaneCommand::TurnTo {
-                at_beacon: Some(b), ..
-            }
-            | PlaneCommand::TurnRelative {
-                at_beacon: Some(b), ..
-            }
-            | PlaneCommand::TurnTowards {
-                at_beacon: Some(b), ..
-            } => {
-                let pos = self
-                    .map
-                    .beacons
-                    .get(*b)
-                    .map(|beacon| beacon.pos)
-                    .ok_or_else(|| CommandError::new(format!("No beacon #{}", b)))?;
+        // Validate optional delay location (beacon or airport) and flight path first.
+        let delay_pos = match &cmd {
+            PlaneCommand::Circle { at: Some(loc), .. }
+            | PlaneCommand::TurnTo { at: Some(loc), .. }
+            | PlaneCommand::TurnRelative { at: Some(loc), .. }
+            | PlaneCommand::TurnTowards { at: Some(loc), .. } => {
+                if self.classic_mode && matches!(loc, DelayLocation::Airport(_)) {
+                    return Err(CommandError::new(
+                        "Delayed airport commands are disabled in classic mode",
+                    ));
+                }
+                let pos = self.resolve_nav_target(loc.to_nav_target())?;
                 if !plane_snapshot
                     .dir
                     .is_in_flight_path(plane_snapshot.pos, pos)
                 {
-                    return Err(CommandError::new("Beacon is not in flight path"));
+                    let label = match loc {
+                        DelayLocation::Beacon(_) => "Beacon",
+                        DelayLocation::Airport(_) => "Airport",
+                    };
+                    return Err(CommandError::new(format!(
+                        "{} is not in flight path",
+                        label
+                    )));
                 }
-                Some((*b, pos))
+                Some((*loc, pos))
             }
             _ => None,
         };
@@ -707,7 +707,7 @@ impl GameState {
             }
             PlaneCommand::TurnTowards { target, .. } => {
                 let target_pos = self.resolve_nav_target(*target)?;
-                let origin_pos = beacon_pos.map(|(_, pos)| pos).unwrap_or(plane_snapshot.pos);
+                let origin_pos = delay_pos.map(|(_, pos)| pos).unwrap_or(plane_snapshot.pos);
                 let dir = Direction::towards(origin_pos, target_pos)
                     .ok_or_else(|| CommandError::new("Plane is already at the target location"))?;
                 Some(HeadingCommand::TurnTo(dir))
@@ -761,12 +761,9 @@ impl GameState {
             | PlaneCommand::TurnRelative { .. }
             | PlaneCommand::TurnTowards { .. } => {
                 let action = resolved_heading.unwrap();
-                if let Some((b_idx, _)) = beacon_pos {
+                if let Some((location, _)) = delay_pos {
                     p.heading_cmd = HeadingCommand::Maintain;
-                    p.delayed = Some(DelayedCommand {
-                        beacon: b_idx,
-                        action,
-                    });
+                    p.delayed = Some(DelayedCommand { location, action });
                 } else {
                     let current_heading = match p.heading_cmd {
                         HeadingCommand::Circle(dir) => HeadingCommand::Circle(dir),
@@ -838,15 +835,17 @@ impl GameState {
                 plane.altitude -= 1;
             }
 
-            // Trigger delayed beacon command when directly over that beacon.
+            // Trigger delayed command when directly over that beacon or airport.
             if let Some(delayed) = plane.delayed {
-                if let Some(beacon) = self.map.beacons.get(delayed.beacon) {
-                    if plane.pos == beacon.pos {
-                        plane.heading_cmd = delayed.action;
-                        plane.delayed = None;
-                        if plane.status == PlaneStatus::Unmarked {
-                            plane.status = PlaneStatus::Marked;
-                        }
+                let target_pos = match delayed.location {
+                    DelayLocation::Beacon(idx) => self.map.beacons.get(idx).map(|b| b.pos),
+                    DelayLocation::Airport(idx) => self.map.airports.get(idx).map(|a| a.pos),
+                };
+                if target_pos == Some(plane.pos) {
+                    plane.heading_cmd = delayed.action;
+                    plane.delayed = None;
+                    if plane.status == PlaneStatus::Unmarked {
+                        plane.status = PlaneStatus::Marked;
                     }
                 }
             }

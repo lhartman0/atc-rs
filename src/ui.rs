@@ -16,7 +16,7 @@ use crate::command::{CommandInput, SubmitOutcome};
 use crate::engine::{GameState, Plane, PlaneCommand, MAX_ALTITUDE};
 use crate::map::{AirspaceMap, MAX_OBJECTS};
 use crate::types::{
-    CircleDir, Coord, Destination, Direction, HeadingCommand, NavTarget, PlaneStatus,
+    CircleDir, Coord, DelayLocation, Destination, Direction, HeadingCommand, NavTarget, PlaneStatus,
 };
 
 /// RAII terminal guard guaranteeing raw mode, mouse capture, and alternate screen are always restored.
@@ -150,7 +150,7 @@ struct PreviewRay {
     entry_dir: Direction,
     /// Final target heading of the ray.
     dir: Direction,
-    /// Optional exclusive stop coordinate (used for approach legs ending at a delayed beacon).
+    /// Optional exclusive stop coordinate (used for approach legs ending at a delayed location).
     stop_at: Option<Coord>,
     /// Optional movement steps until touchdown (altitude 0), inclusive.
     /// When set, the ray stops after `touchdown_steps` cells and marks that final cell with `"><"`.
@@ -172,7 +172,7 @@ struct CommandPreview {
     existing_rays: Vec<PreviewRay>,
     /// Existing holding-pattern orbit rendered in `Magenta` (active or queued delayed circle).
     existing_circle: Option<PreviewCircle>,
-    /// Existing flight-plan targets rendered in bold `Magenta` (destination and existing delayed beacon).
+    /// Existing flight-plan targets rendered in bold `Magenta` (destination and existing delayed beacon/airport).
     existing_targets: Vec<NavTarget>,
     /// Newly typed turn ray rendered in bright `Red`.
     active_ray: Option<PreviewRay>,
@@ -180,8 +180,8 @@ struct CommandPreview {
     active_circle: Option<PreviewCircle>,
     /// Newly typed navigation target (`tt[abe]<n>`) rendered in bold bright `Red`.
     active_target: Option<NavTarget>,
-    /// Newly typed delayed beacon (`@b<n>`) rendered in bold bright `Red`.
-    active_delay_beacon: Option<usize>,
+    /// Newly typed delayed location (`@b<n>` / `@a<n>`) rendered in bold bright `Red`.
+    active_delay_target: Option<NavTarget>,
 }
 
 fn highlighted_plane(
@@ -279,19 +279,18 @@ fn command_preview(
             return;
         }
         if let Some(delayed) = plane.delayed {
-            if let Some(beacon) = state.map.beacons.get(delayed.beacon) {
-                preview
-                    .existing_targets
-                    .push(NavTarget::Beacon(delayed.beacon));
-                let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, beacon.pos) {
+            let nav = delayed.location.to_nav_target();
+            if let Ok(delay_pos) = state.resolve_nav_target(nav) {
+                preview.existing_targets.push(nav);
+                let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, delay_pos) {
                     preview.existing_rays.push(PreviewRay {
                         origin: plane.pos,
                         entry_dir: plane.dir,
                         dir: plane.dir,
-                        stop_at: Some(beacon.pos),
+                        stop_at: Some(delay_pos),
                         touchdown_steps,
                     });
-                    let dist = chebyshev_dist(plane.pos, beacon.pos);
+                    let dist = chebyshev_dist(plane.pos, delay_pos);
                     touchdown_steps.map(|s| s.saturating_sub(dist))
                 } else {
                     touchdown_steps
@@ -300,7 +299,7 @@ fn command_preview(
                     match delayed.action {
                         HeadingCommand::TurnTo(dir) => {
                             preview.existing_rays.push(PreviewRay {
-                                origin: beacon.pos,
+                                origin: delay_pos,
                                 entry_dir: plane.dir,
                                 dir,
                                 stop_at: None,
@@ -309,7 +308,7 @@ fn command_preview(
                         }
                         HeadingCommand::Circle(circle_dir) => {
                             preview.existing_circle = Some(PreviewCircle {
-                                origin: beacon.pos,
+                                origin: delay_pos,
                                 entry_dir: plane.dir,
                                 circle_dir,
                                 touchdown_steps: remaining_steps,
@@ -352,35 +351,36 @@ fn command_preview(
         return preview;
     };
 
-    let resolve_delay_origin = |at_beacon: Option<usize>,
+    let resolve_delay_origin = |at: Option<DelayLocation>,
                                 preview: &mut CommandPreview|
      -> Option<(Coord, Option<usize>)> {
-        match at_beacon {
-            Some(idx) => {
-                let beacon = state.map.beacons.get(idx)?;
-                preview.active_delay_beacon = Some(idx);
-                let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, beacon.pos) {
+        match at {
+            Some(loc) => {
+                let nav = loc.to_nav_target();
+                let pos = state.resolve_nav_target(nav).ok()?;
+                preview.active_delay_target = Some(nav);
+                let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, pos) {
                     preview.existing_rays.push(PreviewRay {
                         origin: plane.pos,
                         entry_dir: plane.dir,
                         dir: plane.dir,
-                        stop_at: Some(beacon.pos),
+                        stop_at: Some(pos),
                         touchdown_steps,
                     });
-                    let dist = chebyshev_dist(plane.pos, beacon.pos);
+                    let dist = chebyshev_dist(plane.pos, pos);
                     touchdown_steps.map(|s| s.saturating_sub(dist))
                 } else {
                     touchdown_steps
                 };
-                Some((beacon.pos, remaining_steps))
+                Some((pos, remaining_steps))
             }
             None => Some((plane.pos, touchdown_steps)),
         }
     };
 
     match *cmd {
-        PlaneCommand::TurnTo { dir, at_beacon } => {
-            if let Some((origin, remaining_steps)) = resolve_delay_origin(at_beacon, &mut preview) {
+        PlaneCommand::TurnTo { dir, at } => {
+            if let Some((origin, remaining_steps)) = resolve_delay_origin(at, &mut preview) {
                 if remaining_steps != Some(0) {
                     preview.active_ray = Some(PreviewRay {
                         origin,
@@ -395,9 +395,9 @@ fn command_preview(
         PlaneCommand::TurnRelative {
             clockwise,
             steps,
-            at_beacon,
+            at,
         } => {
-            if let Some((origin, remaining_steps)) = resolve_delay_origin(at_beacon, &mut preview) {
+            if let Some((origin, remaining_steps)) = resolve_delay_origin(at, &mut preview) {
                 if remaining_steps != Some(0) {
                     let base = plane.planned_heading();
                     let dir = if clockwise {
@@ -415,8 +415,8 @@ fn command_preview(
                 }
             }
         }
-        PlaneCommand::TurnTowards { target, at_beacon } => {
-            let origin = resolve_delay_origin(at_beacon, &mut preview);
+        PlaneCommand::TurnTowards { target, at } => {
+            let origin = resolve_delay_origin(at, &mut preview);
             if let Ok(target_pos) = state.resolve_nav_target(target) {
                 preview.active_target = Some(target);
                 if let Some((from, remaining_steps)) = origin {
@@ -434,8 +434,8 @@ fn command_preview(
                 }
             }
         }
-        PlaneCommand::Circle { dir, at_beacon } => {
-            if let Some((origin, remaining_steps)) = resolve_delay_origin(at_beacon, &mut preview) {
+        PlaneCommand::Circle { dir, at } => {
+            if let Some((origin, remaining_steps)) = resolve_delay_origin(at, &mut preview) {
                 if remaining_steps != Some(0) {
                     preview.active_circle = Some(PreviewCircle {
                         origin,
@@ -634,15 +634,15 @@ fn build_radar_cells(
         let digit = char::from_digit(idx as u32, 10).unwrap_or('?');
         let x = beacon.pos.x as usize;
         let y = beacon.pos.y as usize;
-        let style = if preview.active_target == Some(NavTarget::Beacon(idx))
-            || preview.active_delay_beacon == Some(idx)
-        {
-            CellStyle::PreviewTarget
-        } else if preview.existing_targets.contains(&NavTarget::Beacon(idx)) {
-            CellStyle::ExistingTarget
-        } else {
-            CellStyle::Beacon
-        };
+        let nav = NavTarget::Beacon(idx);
+        let style =
+            if preview.active_target == Some(nav) || preview.active_delay_target == Some(nav) {
+                CellStyle::PreviewTarget
+            } else if preview.existing_targets.contains(&nav) {
+                CellStyle::ExistingTarget
+            } else {
+                CellStyle::Beacon
+            };
         grid[y][x] = RadarCell::new('*', digit, style);
     }
 
@@ -651,11 +651,12 @@ fn build_radar_cells(
         let digit = char::from_digit(idx as u32, 10).unwrap_or('?');
         let x = airport.pos.x as usize;
         let y = airport.pos.y as usize;
+        let nav = NavTarget::Airport(idx);
         let style = if grid[y][x].style == CellStyle::Touchdown {
             CellStyle::Touchdown
-        } else if preview.active_target == Some(NavTarget::Airport(idx)) {
+        } else if preview.active_target == Some(nav) || preview.active_delay_target == Some(nav) {
             CellStyle::PreviewTarget
-        } else if preview.existing_targets.contains(&NavTarget::Airport(idx)) {
+        } else if preview.existing_targets.contains(&nav) {
             CellStyle::ExistingTarget
         } else {
             CellStyle::Airport
@@ -3239,7 +3240,7 @@ mod tests {
             false,
         );
         plane_b.delayed = Some(DelayedCommand {
-            beacon: 0,
+            location: DelayLocation::Beacon(0),
             action: HeadingCommand::TurnTo(Direction::NORTH_EAST),
         });
         // Plane 'c' at (4, 7) currently circling, destination Airport 0 (3, 6).
@@ -3281,14 +3282,31 @@ mod tests {
             false,
         );
         plane_e.delayed = Some(DelayedCommand {
-            beacon: 0,
+            location: DelayLocation::Beacon(0),
             action: HeadingCommand::Circle(CircleDir::Left),
+        });
+        // Plane 'f' at (1, 6) heading EAST with delayed turn SOUTH at Airport 0 (3, 6).
+        let mut plane_f = make_plane(
+            5,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(1, 6),
+            5,
+            30,
+            Destination::Exit(0),
+            Destination::Exit(3),
+            false,
+        );
+        plane_f.delayed = Some(DelayedCommand {
+            location: DelayLocation::Airport(0),
+            action: HeadingCommand::TurnTo(Direction::SOUTH),
         });
 
         state.airborne.push(plane_a);
         state.airborne.push(plane_b);
         state.airborne.push(plane_c);
         state.airborne.push(plane_e);
+        state.airborne.push(plane_f);
         state.ground.push(plane_d);
 
         let cursor = BeaconCursor::new(&state.map);
@@ -3419,6 +3437,20 @@ mod tests {
         assert!(command_preview(&state, &input, cursor, false, opts_on)
             .active_ray
             .is_none());
+        // 7. Typing 'f' (existing delayed turn SOUTH @ a0) highlights Exit 3 and Airport 0 in Magenta,
+        //    stops approach leg at Airport 0 (3,6), and extends SOUTH ray from Airport 0.
+        input.clear();
+        input.push_char('f');
+        let prev_f = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_f = build_radar_cells(&state, Some('f'), &prev_f);
+        assert_eq!(grid_f[9][5].style, CellStyle::ExistingTarget); // Exit 3
+        assert_eq!(grid_f[6][3].style, CellStyle::ExistingTarget); // Delayed Airport 0
+        assert_eq!(grid_f[6][2].chars, ['-', '-']);
+        assert_eq!(grid_f[6][2].style, CellStyle::ExistingLine);
+        assert_eq!(grid_f[6][4].style, CellStyle::EmptyDot); // Approach stops at Airport 0
+        assert_eq!(grid_f[7][3].chars, ['|', ' ']);
+        assert_eq!(grid_f[7][3].style, CellStyle::ExistingLine);
+        assert_eq!(grid_f[8][3].style, CellStyle::ExistingLine);
     }
 
     #[test]
@@ -3445,6 +3477,21 @@ mod tests {
         );
         plane_a.heading_cmd = HeadingCommand::TurnTo(Direction::SOUTH_EAST);
         state.airborne.push(plane_a);
+
+        // Plane 'b' at (3, 3) heading SOUTH toward Airport 0 (3, 6), destination Exit 1 (11, 4).
+        let mut plane_b = make_plane(
+            1,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(3, 3),
+            5,
+            30,
+            Destination::Exit(2),
+            Destination::Exit(1),
+            false,
+        );
+        plane_b.dir = Direction::SOUTH;
+        state.airborne.push(plane_b);
 
         let cursor = BeaconCursor::new(&state.map);
         let opts_on = UiOptions {
@@ -3528,6 +3575,47 @@ mod tests {
         assert_eq!(grid_del[3][6].chars, ['|', ' ']);
         assert_eq!(grid_del[3][6].style, CellStyle::PreviewLine);
 
+        // 5b. Delayed turn at Airport 0 ('btd@a0'):
+        //     approach leg (3,3)->(3,6) is Magenta, Airport 0 is bright Red, EAST ray from (3,6) is bright Red.
+        input.clear();
+        for ch in ['b', 't', 'd', '@', 'a', '0'] {
+            input.push_char(ch);
+        }
+        let prev_ap_del = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(prev_ap_del.active_delay_target, Some(NavTarget::Airport(0)));
+        let grid_ap_del = build_radar_cells(&state, Some('b'), &prev_ap_del);
+        assert_eq!(grid_ap_del[5][3].chars, ['|', ' ']);
+        assert_eq!(grid_ap_del[5][3].style, CellStyle::ExistingLine);
+        assert_eq!(grid_ap_del[6][3].chars, ['^', '0']);
+        assert_eq!(grid_ap_del[6][3].style, CellStyle::PreviewTarget); // Airport 0
+        assert_eq!(grid_ap_del[7][3].style, CellStyle::EmptyDot); // Approach stops at Airport 0
+        assert_eq!(grid_ap_del[6][4].chars, ['-', '-']);
+        assert_eq!(grid_ap_del[6][4].style, CellStyle::PreviewLine);
+
+        // 5c. Delayed circle at Airport 0 ('bcl@a0'): Airport 0 bright Red, CCW orbit around (3,6).
+        input.clear();
+        for ch in ['b', 'c', 'l', '@', 'a', '0'] {
+            input.push_char(ch);
+        }
+        let prev_ap_circ = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(
+            prev_ap_circ.active_delay_target,
+            Some(NavTarget::Airport(0))
+        );
+        assert_eq!(
+            prev_ap_circ.active_circle,
+            Some(PreviewCircle {
+                origin: Coord::new(3, 6),
+                entry_dir: Direction::SOUTH,
+                circle_dir: CircleDir::Left,
+                touchdown_steps: None,
+            })
+        );
+        let grid_ap_circ = build_radar_cells(&state, Some('b'), &prev_ap_circ);
+        assert_eq!(grid_ap_circ[6][3].style, CellStyle::PreviewTarget);
+        assert_eq!(grid_ap_circ[6][4].chars, ['o', ' ']);
+        assert_eq!(grid_ap_circ[6][4].style, CellStyle::PreviewLine);
+
         // 6. Delayed circle ('ac@b0'): approach leg Magenta, beacon *0 bright Red,
         //    no active ray, and bright Red CW orbit around *0: (6,5), (5,5), (5,4).
         input.clear();
@@ -3536,7 +3624,7 @@ mod tests {
         }
         let prev_circ = command_preview(&state, &input, cursor, false, opts_on);
         assert!(prev_circ.active_ray.is_none());
-        assert_eq!(prev_circ.active_delay_beacon, Some(0));
+        assert_eq!(prev_circ.active_delay_target, Some(NavTarget::Beacon(0)));
         assert_eq!(prev_circ.existing_rays.len(), 1);
         assert_eq!(
             prev_circ.active_circle,
@@ -3558,7 +3646,7 @@ mod tests {
         assert_eq!(grid_circ[5][5].style, CellStyle::PreviewLine);
         assert_eq!(grid_circ[4][6].style, CellStyle::PreviewTarget);
 
-        // 7. Nonexistent target ('atte9') and nonexistent delayed beacon ('atte2@b9') degrade cleanly.
+        // 7. Nonexistent target ('atte9') and nonexistent delayed beacon/airport degrade cleanly.
         input.clear();
         for ch in ['a', 't', 't', 'e', '9'] {
             input.push_char(ch);
@@ -3573,8 +3661,16 @@ mod tests {
         }
         let prev_bad_bcn = command_preview(&state, &input, cursor, false, opts_on);
         assert_eq!(prev_bad_bcn.active_target, Some(NavTarget::Exit(2)));
-        assert_eq!(prev_bad_bcn.active_delay_beacon, None);
+        assert_eq!(prev_bad_bcn.active_delay_target, None);
         assert_eq!(prev_bad_bcn.active_ray, None);
+
+        input.clear();
+        for ch in ['b', 't', 'd', '@', 'a', '9'] {
+            input.push_char(ch);
+        }
+        let prev_bad_ap = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(prev_bad_ap.active_delay_target, None);
+        assert_eq!(prev_bad_ap.active_ray, None);
 
         // 8. ANSI rendering check: verifies Magenta & Red escape sequences, suppression, and -c + -H compatibility.
         input.clear();
@@ -3721,7 +3817,7 @@ mod tests {
             input.push_char(ch);
         }
         let prev_bad = command_preview(&state, &input, cursor, false, opts_on);
-        assert_eq!(prev_bad.active_delay_beacon, None);
+        assert_eq!(prev_bad.active_delay_target, None);
         assert_eq!(prev_bad.active_circle, None);
 
         // 2. Border clipping: circling into the border stops at the boundary without drawing unreachable cells.
@@ -3792,7 +3888,7 @@ mod tests {
                     'a',
                     PlaneCommand::Circle {
                         dir: circle_dir,
-                        at_beacon: None,
+                        at: None,
                     },
                 )
                 .unwrap();
@@ -3904,7 +4000,7 @@ mod tests {
                     'a',
                     PlaneCommand::TurnTo {
                         dir: target_dir,
-                        at_beacon: None,
+                        at: None,
                     },
                 )
                 .unwrap();
@@ -4095,7 +4191,7 @@ mod tests {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::WEST,
-                    at_beacon: Some(0),
+                    at: Some(DelayLocation::Beacon(0)),
                 },
             )
             .unwrap();
@@ -4123,7 +4219,7 @@ mod tests {
 
         // Existing delayed 180° turn in Magenta.
         bcn_state.airborne[0].delayed = Some(DelayedCommand {
-            beacon: 0,
+            location: DelayLocation::Beacon(0),
             action: HeadingCommand::TurnTo(Direction::WEST),
         });
         input.clear();
@@ -4374,7 +4470,7 @@ mod tests {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::WEST,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -4463,7 +4559,7 @@ mod tests {
         );
         p.target_altitude = 0;
         p.delayed = Some(DelayedCommand {
-            beacon: 0,
+            location: DelayLocation::Beacon(0),
             action: HeadingCommand::TurnTo(Direction::NORTH),
         });
         state.airborne.push(p);
@@ -4530,7 +4626,10 @@ mod tests {
             input.push_char(ch);
         }
         let prev_act_short = command_preview(&state, &input, cursor, false, opts_on);
-        assert_eq!(prev_act_short.active_delay_beacon, Some(0));
+        assert_eq!(
+            prev_act_short.active_delay_target,
+            Some(NavTarget::Beacon(0))
+        );
         assert!(prev_act_short.active_ray.is_none());
         let grid_act_short = build_radar_cells(&state, Some('a'), &prev_act_short);
         assert_eq!(grid_act_short[4][4].chars, ['>', '<']);
@@ -4550,7 +4649,7 @@ mod tests {
         state.airborne[0].pos = Coord::new(6, 4);
         state.airborne[0].altitude = 1;
         state.airborne[0].delayed = Some(DelayedCommand {
-            beacon: 0,
+            location: DelayLocation::Beacon(0),
             action: HeadingCommand::TurnTo(Direction::NORTH),
         });
         input.clear();

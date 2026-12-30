@@ -9,7 +9,8 @@ use atc_rs::map::{builtin_game_names, load_builtin_map, parse_map, BUILTIN_GAMES
 use atc_rs::rng::Rng;
 use atc_rs::score::{finish_game, format_score_table, load_scores, record_score, ScoreEntry};
 use atc_rs::types::{
-    CircleDir, Coord, Destination, Direction, HeadingCommand, NavTarget, PlaneKind, PlaneStatus,
+    CircleDir, Coord, DelayLocation, Destination, Direction, HeadingCommand, NavTarget, PlaneKind,
+    PlaneStatus,
 };
 use atc_rs::ui::{render_radar_plain, screen_to_radar_coord, RunResult};
 
@@ -115,7 +116,7 @@ fn command_parser_matches_all_bsd_manpage_examples() {
             PlaneCommand::TurnRelative {
                 clockwise: false,
                 steps: 1,
-                at_beacon: Some(1),
+                at: Some(DelayLocation::Beacon(1)),
             }
         ))
     );
@@ -127,7 +128,7 @@ fn command_parser_matches_all_bsd_manpage_examples() {
             'c',
             PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at_beacon: None,
+                at: None,
             }
         ))
     );
@@ -139,7 +140,7 @@ fn command_parser_matches_all_bsd_manpage_examples() {
             'g',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Exit(4),
-                at_beacon: Some(2),
+                at: Some(DelayLocation::Beacon(2)),
             }
         ))
     );
@@ -157,7 +158,7 @@ fn command_parser_matches_all_bsd_manpage_examples() {
             's',
             PlaneCommand::TurnTo {
                 dir: Direction::NORTH_WEST,
-                at_beacon: None,
+                at: None,
             }
         ))
     );
@@ -175,7 +176,7 @@ fn command_parser_matches_all_bsd_manpage_examples() {
             'b',
             PlaneCommand::Circle {
                 dir: CircleDir::Left,
-                at_beacon: Some(0),
+                at: Some(DelayLocation::Beacon(0)),
             }
         ))
     );
@@ -186,7 +187,7 @@ fn command_parser_matches_all_bsd_manpage_examples() {
             PlaneCommand::TurnRelative {
                 clockwise: false,
                 steps: 2,
-                at_beacon: None,
+                at: None,
             }
         ))
     );
@@ -196,7 +197,7 @@ fn command_parser_matches_all_bsd_manpage_examples() {
             'e',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Beacon(1),
-                at_beacon: None,
+                at: None,
             }
         ))
     );
@@ -226,7 +227,7 @@ fn command_input_supports_backspace_help_and_fast_forward() {
             command: PlaneCommand::TurnRelative {
                 clockwise: true,
                 steps: 2,
-                at_beacon: None,
+                at: None,
             }
         }
     );
@@ -379,7 +380,7 @@ fn airport_takeoff_and_landing_rules() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
-                at_beacon: None
+                at: None
             }
         )
         .is_err());
@@ -489,7 +490,7 @@ fn delayed_beacon_command_executes_and_remarks_unmarked_plane() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at_beacon: Some(0),
+                at: Some(DelayLocation::Beacon(0)),
             },
         )
         .unwrap();
@@ -542,20 +543,20 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
     for cmd in [
         PlaneCommand::TurnTo {
             dir: Direction::NORTH,
-            at_beacon: Some(0),
+            at: Some(DelayLocation::Beacon(0)),
         },
         PlaneCommand::TurnRelative {
             clockwise: true,
             steps: 1,
-            at_beacon: Some(0),
+            at: Some(DelayLocation::Beacon(0)),
         },
         PlaneCommand::TurnTowards {
             target: NavTarget::Exit(0),
-            at_beacon: Some(0),
+            at: Some(DelayLocation::Beacon(0)),
         },
         PlaneCommand::Circle {
             dir: CircleDir::Left,
-            at_beacon: Some(0),
+            at: Some(DelayLocation::Beacon(0)),
         },
     ] {
         let err = state.apply_command('a', cmd).unwrap_err();
@@ -570,7 +571,7 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::NORTH,
-                at_beacon: Some(0),
+                at: Some(DelayLocation::Beacon(0)),
             },
         )
         .unwrap();
@@ -582,12 +583,15 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
             'a',
             PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at_beacon: Some(1),
+                at: Some(DelayLocation::Beacon(1)),
             },
         )
         .unwrap_err();
     assert_eq!(err.message, "Beacon is not in flight path");
-    assert_eq!(state.find_plane('a').unwrap().delayed.unwrap().beacon, 0);
+    assert_eq!(
+        state.find_plane('a').unwrap().delayed.unwrap().location,
+        DelayLocation::Beacon(0)
+    );
 
     // Already standing on beacon 0 is rejected (strictly ahead required).
     state.airborne[0].pos = b0;
@@ -596,7 +600,7 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at_beacon: Some(0),
+                at: Some(DelayLocation::Beacon(0)),
             },
         )
         .unwrap_err();
@@ -610,7 +614,7 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
             'a',
             PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at_beacon: None,
+                at: None,
             },
         )
         .unwrap();
@@ -619,7 +623,7 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at_beacon: Some(0),
+                at: Some(DelayLocation::Beacon(0)),
             },
         )
         .unwrap();
@@ -651,7 +655,7 @@ fn circling_orbits_in_four_move_loop() {
             'a',
             PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at_beacon: None,
+                at: None,
             },
         )
         .unwrap();
@@ -906,7 +910,7 @@ fn beacon_placement_rules_and_immediate_command_usability() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at_beacon: Some(2),
+                at: Some(DelayLocation::Beacon(2)),
             },
         )
         .is_err());
@@ -929,7 +933,7 @@ fn beacon_placement_rules_and_immediate_command_usability() {
             'b',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at_beacon: Some(2),
+                at: Some(DelayLocation::Beacon(2)),
             },
         )
         .unwrap();
@@ -1030,7 +1034,7 @@ fn classic_mode_disables_earned_live_beacons() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at_beacon: Some(0),
+                at: Some(DelayLocation::Beacon(0)),
             },
         )
         .unwrap();
@@ -1288,7 +1292,7 @@ fn command_input_covers_all_states_help_hints_and_rejections() {
             'a',
             PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at_beacon: Some(1),
+                at: Some(DelayLocation::Beacon(1)),
             }
         ))
     );
@@ -1298,7 +1302,7 @@ fn command_input_covers_all_states_help_hints_and_rejections() {
             'a',
             PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at_beacon: None,
+                at: None,
             }
         ))
     );
@@ -1309,7 +1313,7 @@ fn command_input_covers_all_states_help_hints_and_rejections() {
             PlaneCommand::TurnRelative {
                 clockwise: true,
                 steps: 1,
-                at_beacon: None,
+                at: None,
             }
         ))
     );
@@ -1320,7 +1324,7 @@ fn command_input_covers_all_states_help_hints_and_rejections() {
             PlaneCommand::TurnRelative {
                 clockwise: true,
                 steps: 2,
-                at_beacon: None,
+                at: None,
             }
         ))
     );
@@ -1330,7 +1334,7 @@ fn command_input_covers_all_states_help_hints_and_rejections() {
             'a',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Airport(0),
-                at_beacon: None,
+                at: None,
             }
         ))
     );
@@ -1340,7 +1344,7 @@ fn command_input_covers_all_states_help_hints_and_rejections() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::NORTH,
-                at_beacon: Some(2),
+                at: Some(DelayLocation::Beacon(2)),
             }
         ))
     );
@@ -1443,7 +1447,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             PlaneCommand::TurnRelative {
                 clockwise: true,
                 steps: 2,
-                at_beacon: None,
+                at: None,
             },
         )
         .unwrap();
@@ -1454,7 +1458,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             PlaneCommand::TurnRelative {
                 clockwise: false,
                 steps: 1,
-                at_beacon: Some(0),
+                at: Some(DelayLocation::Beacon(0)),
             },
         )
         .unwrap();
@@ -1469,7 +1473,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::Circle {
                 dir: CircleDir::Left,
-                at_beacon: Some(9),
+                at: Some(DelayLocation::Beacon(9)),
             }
         )
         .is_err());
@@ -1480,7 +1484,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Airport(0),
-                at_beacon: None,
+                at: None,
             },
         )
         .unwrap();
@@ -1489,7 +1493,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Beacon(0),
-                at_beacon: None,
+                at: None,
             },
         )
         .unwrap();
@@ -1498,7 +1502,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Exit(0),
-                at_beacon: Some(0),
+                at: Some(DelayLocation::Beacon(0)),
             },
         )
         .unwrap();
@@ -1507,7 +1511,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Airport(9),
-                at_beacon: None,
+                at: None,
             }
         )
         .is_err());
@@ -1516,7 +1520,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Beacon(9),
-                at_beacon: None,
+                at: None,
             }
         )
         .is_err());
@@ -1525,7 +1529,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Exit(9),
-                at_beacon: None,
+                at: None,
             }
         )
         .is_err());
@@ -1534,7 +1538,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Beacon(0),
-                at_beacon: Some(0),
+                at: Some(DelayLocation::Beacon(0)),
             }
         )
         .is_err());
@@ -1548,20 +1552,25 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
         p.heading_cmd = HeadingCommand::Circle(CircleDir::Right);
         assert_eq!(p.info_command_string(), "Circle");
         p.delayed = Some(DelayedCommand {
-            beacon: 1,
+            location: DelayLocation::Beacon(1),
             action: HeadingCommand::Circle(CircleDir::Left),
         });
         assert_eq!(p.info_command_string(), "Circle L @ b1");
         p.delayed = Some(DelayedCommand {
-            beacon: 1,
+            location: DelayLocation::Beacon(1),
             action: HeadingCommand::Circle(CircleDir::Right),
         });
         assert_eq!(p.info_command_string(), "Circle @ b1");
         p.delayed = Some(DelayedCommand {
-            beacon: 1,
+            location: DelayLocation::Beacon(1),
             action: HeadingCommand::Maintain,
         });
         assert_eq!(p.info_command_string(), " @ b1");
+        p.delayed = Some(DelayedCommand {
+            location: DelayLocation::Airport(0),
+            action: HeadingCommand::Circle(CircleDir::Right),
+        });
+        assert_eq!(p.info_command_string(), "Circle @ a0");
     }
 
     // CircleDir::Left 4-move orbit.
@@ -1581,7 +1590,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'a',
             PlaneCommand::Circle {
                 dir: CircleDir::Left,
-                at_beacon: None,
+                at: None,
             },
         )
         .unwrap();
@@ -1798,7 +1807,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::EAST,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1811,7 +1820,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::NORTH,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1825,7 +1834,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 PlaneCommand::TurnRelative {
                     clockwise: true,
                     steps: 2,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1838,7 +1847,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::TurnTowards {
                     target: NavTarget::Beacon(0),
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1851,7 +1860,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Right,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1864,7 +1873,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Left,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1877,7 +1886,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::NORTH,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1890,7 +1899,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::SOUTH,
-                    at_beacon: Some(0),
+                    at: Some(DelayLocation::Beacon(0)),
                 },
             )
             .unwrap();
@@ -1900,7 +1909,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::NORTH,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1914,7 +1923,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Right,
-                    at_beacon: Some(0),
+                    at: Some(DelayLocation::Beacon(0)),
                 },
             )
             .unwrap();
@@ -1924,7 +1933,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Right,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1970,7 +1979,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::NORTH,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1982,7 +1991,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::TurnTowards {
                     target: NavTarget::Beacon(0),
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -1995,7 +2004,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::EAST,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -2008,7 +2017,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Right,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -2019,7 +2028,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Left,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -2031,7 +2040,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::SOUTH,
-                    at_beacon: Some(0),
+                    at: Some(DelayLocation::Beacon(0)),
                 },
             )
             .unwrap();
@@ -2042,7 +2051,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 PlaneCommand::TurnRelative {
                     clockwise: true,
                     steps: 2,
-                    at_beacon: Some(0),
+                    at: Some(DelayLocation::Beacon(0)),
                 },
             )
             .unwrap();
@@ -2052,7 +2061,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::TurnTowards {
                     target: NavTarget::Exit(0),
-                    at_beacon: Some(0),
+                    at: Some(DelayLocation::Beacon(0)),
                 },
             )
             .unwrap();
@@ -2062,7 +2071,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Right,
-                    at_beacon: Some(0),
+                    at: Some(DelayLocation::Beacon(0)),
                 },
             )
             .unwrap();
@@ -2079,7 +2088,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::SOUTH,
-                    at_beacon: Some(9),
+                    at: Some(DelayLocation::Beacon(9)),
                 },
             )
             .is_err());
@@ -2109,7 +2118,7 @@ fn delayed_beacon_command_keeps_ignored_plane_ignored_on_execution() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at_beacon: Some(0),
+                at: Some(DelayLocation::Beacon(0)),
             },
         )
         .unwrap();
@@ -2161,7 +2170,7 @@ fn classic_mode_does_not_auto_mark_on_altitude_turn_or_circle_commands() {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::EAST,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -2173,7 +2182,7 @@ fn classic_mode_does_not_auto_mark_on_altitude_turn_or_circle_commands() {
                 PlaneCommand::TurnRelative {
                     clockwise: false,
                     steps: 2,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -2184,7 +2193,7 @@ fn classic_mode_does_not_auto_mark_on_altitude_turn_or_circle_commands() {
                 'a',
                 PlaneCommand::TurnTowards {
                     target: NavTarget::Exit(0),
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -2195,7 +2204,7 @@ fn classic_mode_does_not_auto_mark_on_altitude_turn_or_circle_commands() {
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Right,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -2206,7 +2215,7 @@ fn classic_mode_does_not_auto_mark_on_altitude_turn_or_circle_commands() {
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Left,
-                    at_beacon: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -2536,7 +2545,7 @@ fn prop_takeoff_on_odd_tick_holds_at_altitude_zero_until_even_tick() {
             'b',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
-                at_beacon: None
+                at: None
             }
         )
         .is_err());
@@ -2545,7 +2554,7 @@ fn prop_takeoff_on_odd_tick_holds_at_altitude_zero_until_even_tick() {
             'b',
             PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at_beacon: None
+                at: None
             }
         )
         .is_err());
@@ -2708,4 +2717,290 @@ fn exit_spawn_enforces_bsd_four_unit_clearance() {
     assert!(state.try_spawn_plane());
     assert_eq!(state.airborne.len(), 2);
     assert_eq!(state.airborne[1].pos, Coord::new(0, 7));
+}
+
+#[test]
+fn command_parser_supports_delayed_airport_commands() {
+    assert_eq!(
+        CommandInput::parse_str("atlaa0"),
+        Ok((
+            'a',
+            PlaneCommand::TurnRelative {
+                clockwise: false,
+                steps: 1,
+                at: Some(DelayLocation::Airport(0)),
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("atl@a1"),
+        Ok((
+            'a',
+            PlaneCommand::TurnRelative {
+                clockwise: false,
+                steps: 1,
+                at: Some(DelayLocation::Airport(1)),
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("atd@a0"),
+        Ok((
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::EAST,
+                at: Some(DelayLocation::Airport(0)),
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("gtte4@a1"),
+        Ok((
+            'g',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Exit(4),
+                at: Some(DelayLocation::Airport(1)),
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("gtte4aa1"),
+        Ok((
+            'g',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Exit(4),
+                at: Some(DelayLocation::Airport(1)),
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("bcl@a0"),
+        Ok((
+            'b',
+            PlaneCommand::Circle {
+                dir: CircleDir::Left,
+                at: Some(DelayLocation::Airport(0)),
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("bcaa0"),
+        Ok((
+            'b',
+            PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at: Some(DelayLocation::Airport(0)),
+            }
+        ))
+    );
+    assert_eq!(
+        CommandInput::parse_str("dtL@A0"),
+        Ok((
+            'd',
+            PlaneCommand::TurnRelative {
+                clockwise: false,
+                steps: 2,
+                at: Some(DelayLocation::Airport(0)),
+            }
+        ))
+    );
+    // Incomplete or invalid delayed airport forms fail.
+    assert!(CommandInput::parse_str("atw@a").is_err());
+    assert!(CommandInput::parse_str("atw@ax").is_err());
+}
+
+#[test]
+fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+    // Default map Airport 0 is at (20, 15) facing North; Airport 1 is at (20, 18) facing East.
+    let ap0 = Coord::new(20, 15);
+
+    // 1. Overflying Airport 0 triggers delayed turn, formats `@ a0`, re-marks Unmarked planes.
+    let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(19, 15),
+        Direction::EAST,
+        5,
+        Destination::Exit(4),
+        false,
+    ));
+    state.apply_command('a', PlaneCommand::Unmark).unwrap();
+    state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at: Some(DelayLocation::Airport(0)),
+            },
+        )
+        .unwrap();
+
+    // Queuing a delayed airport command does not auto-mark.
+    assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Unmarked);
+    assert_eq!(
+        state.find_plane('a').unwrap().info_line(),
+        "a5 E4: 180 @ a0"
+    );
+
+    state.step(); // arrives over Airport 0 at (20, 15) alt 5 (overflies, does not land)
+    assert!(!state.is_over());
+    assert_eq!(state.find_plane('a').unwrap().pos, ap0);
+
+    state.step(); // triggers delayed turn South at (20, 15), moves to (20, 16), re-marks!
+    let p = state.find_plane('a').unwrap();
+    assert_eq!(p.pos, Coord::new(20, 16));
+    assert_eq!(p.dir, Direction::SOUTH);
+    assert_eq!(p.status, PlaneStatus::Marked);
+    assert!(p.delayed.is_none());
+
+    // 2. Ignored planes stay Ignored when a delayed airport command triggers.
+    let mut ign_state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    ign_state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(19, 15),
+        Direction::EAST,
+        5,
+        Destination::Exit(4),
+        false,
+    ));
+    ign_state.apply_command('a', PlaneCommand::Ignore).unwrap();
+    ign_state
+        .apply_command(
+            'a',
+            PlaneCommand::Circle {
+                dir: CircleDir::Left,
+                at: Some(DelayLocation::Airport(0)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ign_state.find_plane('a').unwrap().info_line(),
+        "a5 E4: Circle L @ a0"
+    );
+    ign_state.step(); // reaches (20, 15)
+    ign_state.step(); // triggers Circle Left from EAST -> NORTH -> (20, 14), stays Ignored
+    let p_ign = ign_state.find_plane('a').unwrap();
+    assert_eq!(p_ign.pos, Coord::new(20, 14));
+    assert_eq!(p_ign.dir, Direction::NORTH);
+    assert_eq!(p_ign.status, PlaneStatus::Ignored);
+    assert_eq!(p_ign.heading_cmd, HeadingCommand::Circle(CircleDir::Left));
+
+    // 3. TurnTowards with delayed airport computes heading from the airport's coordinates.
+    let mut tt_state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    tt_state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(18, 13),
+        Direction::SOUTH_EAST, // exact 45-deg diagonal into Airport 0 (20, 15)
+        5,
+        Destination::Airport(1),
+        false,
+    ));
+    // TurnTowards Airport 0 at Airport 0 is rejected (already at target location).
+    assert_eq!(
+        tt_state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTowards {
+                    target: NavTarget::Airport(0),
+                    at: Some(DelayLocation::Airport(0)),
+                },
+            )
+            .unwrap_err()
+            .message,
+        "Plane is already at the target location"
+    );
+    // TurnTowards Airport 1 (20, 18) at Airport 0 (20, 15) -> due SOUTH (180 deg).
+    tt_state
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTowards {
+                target: NavTarget::Airport(1),
+                at: Some(DelayLocation::Airport(0)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        tt_state.find_plane('a').unwrap().info_command_string(),
+        "180 @ a0"
+    );
+
+    // 4. Flight-path & missing-index validation matches beacon rules.
+    let mut val_state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    val_state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(19, 14), // off-axis from (20, 15) when heading EAST
+        Direction::EAST,
+        5,
+        Destination::Exit(0),
+        false,
+    ));
+    assert_eq!(
+        val_state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::SOUTH,
+                    at: Some(DelayLocation::Airport(0)),
+                },
+            )
+            .unwrap_err()
+            .message,
+        "Airport is not in flight path"
+    );
+    assert_eq!(
+        val_state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::SOUTH,
+                    at: Some(DelayLocation::Airport(9)),
+                },
+            )
+            .unwrap_err()
+            .message,
+        "No airport #9"
+    );
+    // Already standing on Airport 0 is rejected (strictly ahead required).
+    val_state.airborne[0].pos = ap0;
+    assert_eq!(
+        val_state
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::SOUTH,
+                    at: Some(DelayLocation::Airport(0)),
+                },
+            )
+            .unwrap_err()
+            .message,
+        "Airport is not in flight path"
+    );
+
+    // 5. Classic mode disables delayed airport commands while keeping delayed beacons working.
+    let mut classic = GameState::new_empty(map, Rng::from_seed(1)).with_classic_mode(true);
+    classic.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(19, 15),
+        Direction::EAST,
+        5,
+        Destination::Exit(4),
+        false,
+    ));
+    assert!(classic
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::SOUTH,
+                at: Some(DelayLocation::Airport(0)),
+            },
+        )
+        .unwrap_err()
+        .message
+        .contains("classic mode"));
 }
