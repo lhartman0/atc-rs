@@ -2855,7 +2855,8 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
     assert_eq!(p.status, PlaneStatus::Marked);
     assert!(p.delayed.is_none());
 
-    // 2. Ignored planes stay Ignored when a delayed airport command triggers.
+    // 2. Delayed circle at an airport goes one space past the airport before starting to circle,
+    //    and keeps Ignored planes Ignored when triggered.
     let mut ign_state = GameState::new_empty(map.clone(), Rng::from_seed(1));
     ign_state.airborne.push(make_plane(
         0,
@@ -2880,13 +2881,58 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
         ign_state.find_plane('a').unwrap().info_line(),
         "a5 E4: Circle L @ a0"
     );
-    ign_state.step(); // reaches (20, 15)
-    ign_state.step(); // triggers Circle Left from EAST -> NORTH -> (20, 14), stays Ignored
+    ign_state.step(); // arrives at Airport 0 (20, 15), does not circle yet
+    assert_eq!(ign_state.find_plane('a').unwrap().pos, Coord::new(20, 15));
+    assert!(ign_state.find_plane('a').unwrap().delayed.is_some());
+    ign_state.step(); // continues one cell past Airport 0 to (21, 15)
+    assert_eq!(ign_state.find_plane('a').unwrap().pos, Coord::new(21, 15));
+    assert_eq!(ign_state.find_plane('a').unwrap().dir, Direction::EAST);
+    assert!(ign_state.find_plane('a').unwrap().delayed.is_some());
+    ign_state.step(); // triggers Circle Left at (21, 15): EAST -> NORTH -> (21, 14), stays Ignored
     let p_ign = ign_state.find_plane('a').unwrap();
-    assert_eq!(p_ign.pos, Coord::new(20, 14));
+    assert_eq!(p_ign.pos, Coord::new(21, 14));
     assert_eq!(p_ign.dir, Direction::NORTH);
     assert_eq!(p_ign.status, PlaneStatus::Ignored);
+    assert!(p_ign.delayed.is_none());
     assert_eq!(p_ign.heading_cmd, HeadingCommand::Circle(CircleDir::Left));
+
+    // Orbit loops back over Airport 0 (20, 15) heading SOUTH on step 3, then returns to (21, 15).
+    ign_state.step(); // WEST -> (20, 14)
+    ign_state.step(); // SOUTH -> (20, 15) (Airport 0)
+    assert_eq!(ign_state.find_plane('a').unwrap().pos, Coord::new(20, 15));
+    assert_eq!(ign_state.find_plane('a').unwrap().dir, Direction::SOUTH);
+    ign_state.step(); // EAST -> (21, 15)
+    assert_eq!(ign_state.find_plane('a').unwrap().pos, Coord::new(21, 15));
+    assert_eq!(ign_state.find_plane('a').unwrap().dir, Direction::EAST);
+
+    // 2b. Diagonal approach with delayed circle at Airport 0 goes one diagonal cell past (20, 15) to (21, 16).
+    let mut diag_state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    diag_state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(19, 14),
+        Direction::SOUTH_EAST,
+        5,
+        Destination::Exit(4),
+        false,
+    ));
+    diag_state
+        .apply_command(
+            'a',
+            PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at: Some(DelayLocation::Airport(0)),
+            },
+        )
+        .unwrap();
+    diag_state.step(); // (20, 15) Airport 0
+    diag_state.step(); // (21, 16) one diagonal cell past Airport 0
+    assert_eq!(diag_state.find_plane('a').unwrap().pos, Coord::new(21, 16));
+    diag_state.step(); // triggers Circle Right: SOUTH_EAST -> SOUTH_WEST -> (20, 17)
+    let p_diag = diag_state.find_plane('a').unwrap();
+    assert_eq!(p_diag.pos, Coord::new(20, 17));
+    assert_eq!(p_diag.dir, Direction::SOUTH_WEST);
+    assert!(p_diag.delayed.is_none());
 
     // 3. TurnTowards with delayed airport computes heading from the airport's coordinates.
     let mut tt_state = GameState::new_empty(map.clone(), Rng::from_seed(1));
