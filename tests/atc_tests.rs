@@ -3502,7 +3502,8 @@ fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_del
     assert_eq!(state.safe_planes, 1);
 
     // 2. Queuing a delayed command on a Marked plane that does not safely land/exit auto-unmarks
-    //    it, and executing the delayed command at Beacon 0 re-marks it automatically.
+    //    it; subsequent off-course altitude changes keep it Unmarked until Beacon 0 triggers and
+    //    re-marks it automatically.
     let mut off_course =
         GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
     off_course.airborne.push(make_plane(
@@ -3527,6 +3528,30 @@ fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_del
         off_course.find_plane('a').unwrap().status,
         PlaneStatus::Unmarked
     );
+
+    // Off-course SetAltitude, Climb, and Descend keep the unmarked delayed plane Unmarked.
+    off_course
+        .apply_command('a', PlaneCommand::SetAltitude(6))
+        .unwrap();
+    assert_eq!(
+        off_course.find_plane('a').unwrap().status,
+        PlaneStatus::Unmarked
+    );
+    off_course
+        .apply_command('a', PlaneCommand::Climb(2))
+        .unwrap();
+    assert_eq!(
+        off_course.find_plane('a').unwrap().status,
+        PlaneStatus::Unmarked
+    );
+    off_course
+        .apply_command('a', PlaneCommand::Descend(1))
+        .unwrap();
+    assert_eq!(
+        off_course.find_plane('a').unwrap().status,
+        PlaneStatus::Unmarked
+    );
+
     off_course.step(); // (12, 8)
     off_course.step(); // (12, 7) Beacon 0
     assert_eq!(
@@ -3538,6 +3563,122 @@ fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_del
     assert_eq!(p_off.pos, Coord::new(13, 7));
     assert_eq!(p_off.dir, Direction::EAST);
     assert_eq!(p_off.status, PlaneStatus::Marked);
+
+    // 2b. An altitude change that makes an unmarked delayed plane safely exit promotes it to Ignored,
+    //     while cancelling the delayed command with an immediate off-course turn re-marks it.
+    let mut promote = GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
+    promote.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(12, 10),
+        Direction::NORTH,
+        7,
+        Destination::Exit(2),
+        false,
+    ));
+    promote
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::EAST,
+                at: Some(DelayLocation::Beacon(0)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        promote.find_plane('a').unwrap().status,
+        PlaneStatus::Unmarked
+    );
+    // Climbing to 8 is still off-course -> stays Unmarked.
+    promote
+        .apply_command('a', PlaneCommand::SetAltitude(8))
+        .unwrap();
+    assert_eq!(
+        promote.find_plane('a').unwrap().status,
+        PlaneStatus::Unmarked
+    );
+    // Climbing to 9 completes the safe exit course to E2 -> promotes to Ignored.
+    promote
+        .apply_command('a', PlaneCommand::SetAltitude(9))
+        .unwrap();
+    assert_eq!(
+        promote.find_plane('a').unwrap().status,
+        PlaneStatus::Ignored
+    );
+
+    // Cancelling an unmarked delayed command with an immediate off-course turn re-marks it.
+    let mut cancel_delay =
+        GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
+    cancel_delay.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(12, 10),
+        Direction::NORTH,
+        5,
+        Destination::Exit(2),
+        false,
+    ));
+    cancel_delay
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::EAST,
+                at: Some(DelayLocation::Beacon(0)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        cancel_delay.find_plane('a').unwrap().status,
+        PlaneStatus::Unmarked
+    );
+    cancel_delay
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::WEST,
+                at: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        cancel_delay.find_plane('a').unwrap().status,
+        PlaneStatus::Marked
+    );
+
+    // Without -i (default mode), an Unmarked plane with a delayed command still re-marks on altitude change.
+    let mut default_delay = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    default_delay.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(12, 10),
+        Direction::NORTH,
+        5,
+        Destination::Exit(2),
+        false,
+    ));
+    default_delay
+        .apply_command('a', PlaneCommand::Unmark)
+        .unwrap();
+    default_delay
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::EAST,
+                at: Some(DelayLocation::Beacon(0)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        default_delay.find_plane('a').unwrap().status,
+        PlaneStatus::Unmarked
+    );
+    default_delay
+        .apply_command('a', PlaneCommand::SetAltitude(6))
+        .unwrap();
+    assert_eq!(
+        default_delay.find_plane('a').unwrap().status,
+        PlaneStatus::Marked
+    );
 
     // 3. Diverting a previously safe auto-ignored plane off course with a delayed command sets it
     //    to Unmarked so it stays dimmed until Beacon 0 and re-marks when the diversion executes.

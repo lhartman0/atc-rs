@@ -5558,6 +5558,11 @@ mod tests {
         );
         assert_eq!(last_status, "Sent: a: turn 0 at beacon #0");
 
+        // Off-course altitude change while Unmarked with pending delay stays Unmarked with normal "Sent:".
+        submit("aa6", &mut state, &mut input, &mut cursor, &mut last_status);
+        assert_eq!(last_status, "Sent: a: altitude 6000 feet");
+        assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Unmarked);
+
         // 6. Classic mode overrides -i and never reports auto-ignored or auto-unmarked.
         let mut classic_state = GameState::new_empty(map, Rng::from_seed(7))
             .with_auto_ignore(true)

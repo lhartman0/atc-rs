@@ -874,7 +874,9 @@ impl GameState {
     ///   - A delayed `@bN`/`@aN` command that does not result in a safe exit or landing
     ///     automatically sets a `Marked` or previously safe plane to `PlaneStatus::Unmarked` so it
     ///     stays dimmed until the delayed command triggers and re-marks it (explicitly `Ignored`
-    ///     off-course planes remain `Ignored`).
+    ///     off-course planes remain `Ignored`). Subsequent off-course altitude changes on an
+    ///     `Unmarked` plane with a pending delayed command keep it `Unmarked` (while an altitude
+    ///     change that completes a safe exit or landing course promotes it to `Ignored`).
     /// - Explicit `Mark`/`Unmark`/`Ignore` commands are always honored as-is.
     pub fn apply_command(
         &mut self,
@@ -1010,7 +1012,7 @@ impl GameState {
 
         enum StatusUpdate {
             None,
-            ImmediateChanged,
+            ImmediateChanged { is_altitude: bool },
             DelayedChanged { was_safe: bool },
         }
 
@@ -1024,7 +1026,7 @@ impl GameState {
                     let changed = alt != p.target_altitude;
                     p.target_altitude = alt;
                     if changed {
-                        StatusUpdate::ImmediateChanged
+                        StatusUpdate::ImmediateChanged { is_altitude: true }
                     } else {
                         StatusUpdate::None
                     }
@@ -1037,7 +1039,7 @@ impl GameState {
                     let changed = next != p.target_altitude;
                     p.target_altitude = next;
                     if changed {
-                        StatusUpdate::ImmediateChanged
+                        StatusUpdate::ImmediateChanged { is_altitude: true }
                     } else {
                         StatusUpdate::None
                     }
@@ -1050,7 +1052,7 @@ impl GameState {
                     let changed = next != p.target_altitude;
                     p.target_altitude = next;
                     if changed {
-                        StatusUpdate::ImmediateChanged
+                        StatusUpdate::ImmediateChanged { is_altitude: true }
                     } else {
                         StatusUpdate::None
                     }
@@ -1095,7 +1097,7 @@ impl GameState {
                         p.delayed = None;
                         p.heading_cmd = action;
                         if heading_changed {
-                            StatusUpdate::ImmediateChanged
+                            StatusUpdate::ImmediateChanged { is_altitude: false }
                         } else {
                             StatusUpdate::None
                         }
@@ -1106,17 +1108,21 @@ impl GameState {
 
         match status_update {
             StatusUpdate::None => {}
-            StatusUpdate::ImmediateChanged => {
+            StatusUpdate::ImmediateChanged { is_altitude } => {
                 if auto_ignore {
                     let safe = {
                         let p = self.find_plane(plane_letter).unwrap();
                         self.is_plane_on_safe_course(p)
                     };
-                    self.find_plane_mut(plane_letter).unwrap().status = if safe {
-                        PlaneStatus::Ignored
-                    } else {
-                        PlaneStatus::Marked
-                    };
+                    let p = self.find_plane_mut(plane_letter).unwrap();
+                    if safe {
+                        p.status = PlaneStatus::Ignored;
+                    } else if !(is_altitude
+                        && p.status == PlaneStatus::Unmarked
+                        && p.delayed.is_some())
+                    {
+                        p.status = PlaneStatus::Marked;
+                    }
                 } else if auto_mark {
                     self.find_plane_mut(plane_letter).unwrap().status = PlaneStatus::Marked;
                 }
