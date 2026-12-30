@@ -97,7 +97,7 @@ pub fn screen_to_radar_coord(map: &AirspaceMap, col: u16, row: u16) -> Option<Co
 /// Optional UI display features (off by default unless enabled via CLI flags).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UiOptions {
-    /// Highlight flight paths and typed turn targets in dark red / red while typing (`-H` / `--highlight`).
+    /// Highlight flight paths and typed turn targets in magenta / red while typing (`-H` / `--highlight`).
     pub highlight_commands: bool,
 }
 
@@ -146,9 +146,9 @@ struct PreviewRay {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CommandPreview {
-    /// Existing flight-plan rays rendered in `DarkRed` (current/planned heading, approach leg, delayed turn).
+    /// Existing flight-plan rays rendered in `Magenta` (current/planned heading, approach leg, delayed turn).
     existing_rays: Vec<PreviewRay>,
-    /// Existing flight-plan targets rendered in bold `DarkRed` (destination and existing delayed beacon).
+    /// Existing flight-plan targets rendered in bold `Magenta` (destination and existing delayed beacon).
     existing_targets: Vec<NavTarget>,
     /// Newly typed turn ray rendered in bright `Red`.
     active_ray: Option<PreviewRay>,
@@ -416,7 +416,7 @@ fn build_radar_cells(
     }
 
     // 2.5. Command preview rays (drawn behind exits, beacons, airports, and planes;
-    //      bright red active ray draws over dark red existing rays).
+    //      bright red active ray draws over magenta existing rays).
     for &ray in &preview.existing_rays {
         draw_preview_ray(&mut grid, map, ray, CellStyle::ExistingLine);
     }
@@ -1021,7 +1021,7 @@ fn draw_screen_with_size<W: Write>(
                     queue!(out, SetForegroundColor(Color::Blue))?;
                 }
                 CellStyle::ExistingLine => {
-                    queue!(out, SetForegroundColor(Color::DarkRed))?;
+                    queue!(out, SetForegroundColor(Color::Magenta))?;
                 }
                 CellStyle::PreviewLine => {
                     queue!(out, SetForegroundColor(Color::Red))?;
@@ -1050,7 +1050,7 @@ fn draw_screen_with_size<W: Write>(
                 CellStyle::ExistingTarget => {
                     queue!(
                         out,
-                        SetForegroundColor(Color::DarkRed),
+                        SetForegroundColor(Color::Magenta),
                         SetAttribute(Attribute::Bold)
                     )?;
                 }
@@ -2585,7 +2585,7 @@ mod tests {
         let mut buf = Vec::new();
         match style {
             CellStyle::ExistingLine => {
-                queue!(buf, SetForegroundColor(Color::DarkRed)).unwrap();
+                queue!(buf, SetForegroundColor(Color::Magenta)).unwrap();
             }
             CellStyle::PreviewLine => {
                 queue!(buf, SetForegroundColor(Color::Red)).unwrap();
@@ -2593,7 +2593,7 @@ mod tests {
             CellStyle::ExistingTarget => {
                 queue!(
                     buf,
-                    SetForegroundColor(Color::DarkRed),
+                    SetForegroundColor(Color::Magenta),
                     SetAttribute(Attribute::Bold)
                 )
                 .unwrap();
@@ -2871,7 +2871,7 @@ mod tests {
     }
 
     #[test]
-    fn command_preview_highlights_existing_flight_plans_and_delays_in_dark_red() {
+    fn command_preview_highlights_existing_flight_plans_and_delays_in_magenta() {
         use crate::types::{CircleDir, DelayedCommand};
 
         let map_src = "\
@@ -2973,7 +2973,7 @@ mod tests {
             CommandPreview::default()
         );
 
-        // 2. Typing 'a' with -H highlights Exit 1 in DarkRed and draws EAST ray behind beacon *0 and planes.
+        // 2. Typing 'a' with -H highlights Exit 1 in Magenta and draws EAST ray behind beacon *0 and planes.
         let prev_a = command_preview(&state, &input, cursor, false, opts_on);
         let grid_a = build_radar_cells(&state, Some('a'), &prev_a);
         assert_eq!(grid_a[4][11].style, CellStyle::ExistingTarget); // Exit 1
@@ -2988,7 +2988,7 @@ mod tests {
         // Plane 'a' itself stays highlighted in PlaneSelected.
         assert_eq!(grid_a[4][3].style, CellStyle::PlaneSelected);
 
-        // Non-heading commands ('aa9') preserve existing DarkRed highlights.
+        // Non-heading commands ('aa9') preserve existing Magenta highlights.
         input.push_char('a');
         input.push_char('9');
         assert_eq!(
@@ -2996,7 +2996,7 @@ mod tests {
             prev_a
         );
 
-        // 3. Typing 'b' (existing delayed turn NE @ b0) highlights Exit 2 and *0 in DarkRed,
+        // 3. Typing 'b' (existing delayed turn NE @ b0) highlights Exit 2 and *0 in Magenta,
         //    stops approach leg at *0, and extends NE ray from *0 to border (behind *1 at (8,2)).
         input.clear();
         input.push_char('b');
@@ -3005,7 +3005,7 @@ mod tests {
         assert_eq!(grid_b[0][5].style, CellStyle::ExistingTarget); // Exit 2
         assert_eq!(grid_b[4][6].style, CellStyle::ExistingTarget); // Delayed beacon *0
 
-        // Approach leg: (3,4) has plane 'a' on top; (4,4) and (5,4) are DarkRed '--'; (7,4) is NOT lit!
+        // Approach leg: (3,4) has plane 'a' on top; (4,4) and (5,4) are Magenta '--'; (7,4) is NOT lit!
         assert_eq!(grid_b[4][3].chars, ['a', '7']);
         assert_eq!(grid_b[4][4].style, CellStyle::ExistingLine);
         assert_eq!(grid_b[4][5].style, CellStyle::ExistingLine);
@@ -3018,7 +3018,7 @@ mod tests {
         assert_eq!(grid_b[1][9].chars, ['/', ' ']);
         assert_eq!(grid_b[1][9].style, CellStyle::ExistingLine);
 
-        // 4. Typing 'e' (existing delayed circle @ b0) shows approach leg to *0 + *0 in DarkRed, no post-beacon ray.
+        // 4. Typing 'e' (existing delayed circle @ b0) shows approach leg to *0 + *0 in Magenta, no post-beacon ray.
         input.clear();
         input.push_char('e');
         let prev_e = command_preview(&state, &input, cursor, false, opts_on);
@@ -3026,7 +3026,7 @@ mod tests {
         assert_eq!(prev_e.existing_rays[0].stop_at, Some(Coord::new(6, 4)));
         assert!(prev_e.existing_targets.contains(&NavTarget::Beacon(0)));
 
-        // 5. Typing 'c' (currently circling, no delay) highlights Airport 0 in DarkRed with no rays.
+        // 5. Typing 'c' (currently circling, no delay) highlights Airport 0 in Magenta with no rays.
         input.clear();
         input.push_char('c');
         let prev_c = command_preview(&state, &input, cursor, false, opts_on);
@@ -3034,8 +3034,8 @@ mod tests {
         let grid_c = build_radar_cells(&state, Some('c'), &prev_c);
         assert_eq!(grid_c[6][3].style, CellStyle::ExistingTarget);
 
-        // 6. Typing ground plane 'd' highlights Exit 3 and NORTH takeoff ray in DarkRed;
-        //    even typing a turn command on a ground plane stays in DarkRed existing-only mode.
+        // 6. Typing ground plane 'd' highlights Exit 3 and NORTH takeoff ray in Magenta;
+        //    even typing a turn command on a ground plane stays in Magenta existing-only mode.
         input.clear();
         input.push_char('d');
         let prev_d = command_preview(&state, &input, cursor, false, opts_on);
@@ -3082,7 +3082,7 @@ mod tests {
         };
 
         // 1. Direct turn 'atx' (SOUTH): bright Red '|' ray from (3,4) down to (3,8); Airport 0 at (3,6) stays on top;
-        //    assigned destination Exit 1 stays DarkRed.
+        //    assigned destination Exit 1 stays Magenta.
         let mut input = CommandInput::new();
         for ch in ['a', 't', 'x'] {
             input.push_char(ch);
@@ -3095,9 +3095,9 @@ mod tests {
         assert_eq!(grid[6][3].style, CellStyle::Airport);
         assert_eq!(grid[7][3].style, CellStyle::PreviewLine);
         assert_eq!(grid[8][3].style, CellStyle::PreviewLine);
-        assert_eq!(grid[4][11].style, CellStyle::ExistingTarget); // Destination Exit 1 stays DarkRed
+        assert_eq!(grid[4][11].style, CellStyle::ExistingTarget); // Destination Exit 1 stays Magenta
 
-        // Backspace back to 'at' restores existing DarkRed planned-heading (SE) ray.
+        // Backspace back to 'at' restores existing Magenta planned-heading (SE) ray.
         input.backspace();
         let prev_back = command_preview(&state, &input, cursor, false, opts_on);
         assert!(prev_back.active_ray.is_none());
@@ -3112,7 +3112,7 @@ mod tests {
         let prev_rel2 = command_preview(&state, &input, cursor, false, opts_on);
         assert_eq!(prev_rel2.active_ray.unwrap().dir, Direction::NORTH_EAST);
 
-        // 3. Turn towards Exit 1 ('atte1'): upgrades destination Exit 1 from DarkRed to bright Red PreviewTarget.
+        // 3. Turn towards Exit 1 ('atte1'): upgrades destination Exit 1 from Magenta to bright Red PreviewTarget.
         input.clear();
         for ch in ['a', 't', 't', 'e', '1'] {
             input.push_char(ch);
@@ -3141,7 +3141,7 @@ mod tests {
         assert_eq!(grid_bcn[2][8].style, CellStyle::PreviewTarget);
 
         // 5. Delayed turn towards Exit 2 at Beacon *0 ('atte2@b0'):
-        //    approach leg (3,4)->(6,4) is DarkRed, Beacon *0 and Exit 2 are bright Red, ray from *0 is bright Red.
+        //    approach leg (3,4)->(6,4) is Magenta, Beacon *0 and Exit 2 are bright Red, ray from *0 is bright Red.
         input.clear();
         for ch in ['a', 't', 't', 'e', '2', '@', 'b', '0'] {
             input.push_char(ch);
@@ -3158,7 +3158,7 @@ mod tests {
         assert_eq!(grid_del[3][6].chars, ['|', ' ']);
         assert_eq!(grid_del[3][6].style, CellStyle::PreviewLine);
 
-        // 6. Delayed circle ('ac@b0'): approach leg DarkRed, beacon *0 bright Red, no active ray.
+        // 6. Delayed circle ('ac@b0'): approach leg Magenta, beacon *0 bright Red, no active ray.
         input.clear();
         for ch in ['a', 'c', '@', 'b', '0'] {
             input.push_char(ch);
@@ -3186,7 +3186,7 @@ mod tests {
         assert_eq!(prev_bad_bcn.active_delay_beacon, None);
         assert_eq!(prev_bad_bcn.active_ray, None);
 
-        // 8. ANSI rendering check: verifies DarkRed & Red escape sequences, suppression, and -c + -H compatibility.
+        // 8. ANSI rendering check: verifies Magenta & Red escape sequences, suppression, and -c + -H compatibility.
         input.clear();
         for ch in ['a', 't', 't', 'e', '2', '@', 'b', '0'] {
             input.push_char(ch);
@@ -3217,13 +3217,13 @@ mod tests {
             String::from_utf8(buf).unwrap()
         };
 
-        // Default (off): no DarkRed or Red preview tokens.
+        // Default (off): no Magenta or Red preview tokens.
         let out_off = render(&state, &input, cursor, false, UiOptions::default());
         assert!(!out_off.contains(&styled_radar_token(CellStyle::PreviewTarget, "2-")));
         assert!(!out_off.contains(&styled_radar_token(CellStyle::PreviewLine, "| ")));
         assert!(!out_off.contains(&styled_radar_token(CellStyle::ExistingLine, "--")));
 
-        // Enabled (-H): renders DarkRed approach '--', DarkRed dest '1 ', bright Red '*0', '2-', and '| '.
+        // Enabled (-H): renders Magenta approach '--', Magenta dest '1 ', bright Red '*0', '2-', and '| '.
         let out_on = render(&state, &input, cursor, false, opts_on);
         assert!(out_on.contains(&styled_radar_token(CellStyle::ExistingLine, "--")));
         assert!(out_on.contains(&styled_radar_token(CellStyle::ExistingTarget, "1 ")));
