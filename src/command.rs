@@ -97,6 +97,11 @@ impl CommandInput {
         self.stack.len() == 1
     }
 
+    /// Lowercase letter (`a`–`z`) of the plane targeted by the current command buffer, if any.
+    pub fn selected_plane(&self) -> Option<char> {
+        self.current().plane
+    }
+
     fn current(&self) -> &Frame {
         self.stack.last().expect("stack never empty")
     }
@@ -523,5 +528,50 @@ fn attach_delay(cmd: PlaneCommand, beacon: usize) -> PlaneCommand {
             at_beacon: Some(beacon),
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_plane_tracks_typed_plane_across_edits_help_and_errors() {
+        let mut ci = CommandInput::new();
+        assert_eq!(ci.selected_plane(), None);
+
+        // Uppercase plane letters are normalized to lowercase.
+        assert!(ci.push_char('A'));
+        assert_eq!(ci.selected_plane(), Some('a'));
+
+        // Subsequent tokens and '?' help preserve the selected plane.
+        assert!(ci.push_char('t'));
+        assert!(ci.push_char('l'));
+        assert!(ci.push_char('?'));
+        assert_eq!(ci.selected_plane(), Some('a'));
+
+        // Backspacing intermediate tokens keeps the plane; backspacing the plane clears it.
+        ci.backspace();
+        assert_eq!(ci.selected_plane(), Some('a'));
+        ci.backspace();
+        assert_eq!(ci.selected_plane(), Some('a'));
+        ci.backspace();
+        assert_eq!(ci.selected_plane(), None);
+
+        // Incomplete submit sets an error while keeping the plane selected for editing;
+        // submitting again clears the error and the selected plane.
+        assert!(ci.push_char('c'));
+        assert_eq!(ci.selected_plane(), Some('c'));
+        assert!(matches!(ci.submit(), SubmitOutcome::Incomplete(_)));
+        assert!(ci.error_message.is_some());
+        assert_eq!(ci.selected_plane(), Some('c'));
+        assert_eq!(ci.submit(), SubmitOutcome::Cleared);
+        assert_eq!(ci.selected_plane(), None);
+
+        // Explicit clear drops the selected plane.
+        assert!(ci.push_char('z'));
+        assert_eq!(ci.selected_plane(), Some('z'));
+        ci.clear();
+        assert_eq!(ci.selected_plane(), None);
     }
 }
