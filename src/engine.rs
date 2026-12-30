@@ -284,6 +284,13 @@ impl fmt::Display for CommandError {
     }
 }
 
+enum PlaneStepOutcome {
+    InFlight,
+    SafeExit,
+    SafeLanding,
+    Failed(GameOverReason),
+}
+
 pub struct GameState {
     pub map: AirspaceMap,
     pub rng: Rng,
@@ -342,8 +349,8 @@ impl GameState {
         }
     }
 
-    /// Enable or disable classic BSD rules (disables earned live beacons, auto-marking on flight
-    /// commands, and delayed airport commands).
+    /// Enable or disable classic BSD rules (disables earned live beacons, auto-marking/ignoring on
+    /// flight commands, and delayed airport commands).
     pub fn with_classic_mode(mut self, classic: bool) -> Self {
         self.classic_mode = classic;
         self
@@ -640,7 +647,16 @@ impl GameState {
         approach_dir: Direction,
         circle_dir: CircleDir,
     ) -> Option<AirportCircleEntry> {
-        let airport = self.map.airports.get(airport_idx)?;
+        Self::airport_circle_entry_for_map(&self.map, airport_idx, approach_dir, circle_dir)
+    }
+
+    fn airport_circle_entry_for_map(
+        map: &AirspaceMap,
+        airport_idx: usize,
+        approach_dir: Direction,
+        circle_dir: CircleDir,
+    ) -> Option<AirportCircleEntry> {
+        let airport = map.airports.get(airport_idx)?;
         let r = airport.dir;
         let r_out = match circle_dir {
             CircleDir::Right => r.turn_cw(2),
@@ -673,12 +689,174 @@ impl GameState {
         })
     }
 
+    /// Simulate one movement step for `plane` against `map`, mutating `plane` in place.
+    fn advance_plane_one_move(map: &AirspaceMap, plane: &mut Plane) -> PlaneStepOutcome {
+        // Consume fuel.
+        plane.fuel -= 1;
+        if plane.fuel < 0 {
+            return PlaneStepOutcome::Failed(GameOverReason::OutOfFuel {
+                plane: plane.letter(),
+            });
+        }
+
+        // Change altitude by at most 1000 feet per movement.
+        if plane.altitude < plane.target_altitude {
+            plane.altitude += 1;
+        } else if plane.altitude > plane.target_altitude {
+            plane.altitude -= 1;
+        }
+
+        // Trigger delayed command when reaching its trigger cell (over the beacon/airport,
+        // or at the holding-pattern entry cell for delayed airport circles).
+        if let Some(delayed) = plane.delayed {
+            let triggered = match (delayed.location, delayed.action) {
+                (DelayLocation::Airport(idx), HeadingCommand::Circle(circle_dir)) => {
+                    Self::airport_circle_entry_for_map(map, idx, plane.dir, circle_dir)
+                        .filter(|entry| entry.trigger_pos == plane.pos)
+                        .map(|entry| HeadingCommand::EnterCircle {
+                            dir: entry.entry_dir,
+                            steps: entry.entry_steps,
+                            circle_dir,
+                        })
+                }
+                (DelayLocation::Beacon(idx), action) => map
+                    .beacons
+                    .get(idx)
+                    .filter(|b| b.pos == plane.pos)
+                    .map(|_| action),
+                (DelayLocation::Airport(idx), action) => map
+                    .airports
+                    .get(idx)
+                    .filter(|a| a.pos == plane.pos)
+                    .map(|_| action),
+            };
+            if let Some(next_cmd) = triggered {
+                plane.heading_cmd = next_cmd;
+                plane.delayed = None;
+                if plane.status == PlaneStatus::Unmarked {
+                    plane.status = PlaneStatus::Marked;
+                }
+            }
+        }
+
+        // Update heading (max 90 degrees per movement).
+        match plane.heading_cmd {
+            HeadingCommand::Maintain => {}
+            HeadingCommand::TurnTo(target) => {
+                plane.dir = plane.dir.step_toward(target);
+                if plane.dir == target {
+                    plane.heading_cmd = HeadingCommand::Maintain;
+                }
+            }
+            HeadingCommand::Circle(CircleDir::Left) => {
+                plane.dir = plane.dir.turn_ccw(2);
+            }
+            HeadingCommand::Circle(CircleDir::Right) => {
+                plane.dir = plane.dir.turn_cw(2);
+            }
+            HeadingCommand::EnterCircle {
+                dir,
+                steps,
+                circle_dir,
+            } => {
+                plane.dir = plane.dir.step_toward(dir);
+                if steps <= 1 {
+                    plane.heading_cmd = HeadingCommand::Circle(circle_dir);
+                } else {
+                    plane.heading_cmd = HeadingCommand::EnterCircle {
+                        dir,
+                        steps: steps - 1,
+                        circle_dir,
+                    };
+                }
+            }
+        }
+
+        // Advance position.
+        let (dx, dy) = plane.dir.delta();
+        plane.pos.x += dx;
+        plane.pos.y += dy;
+
+        // Check landing / ground crash.
+        if plane.altitude == 0 {
+            if let Some(airport_idx) = map.airport_at(plane.pos) {
+                let airport = &map.airports[airport_idx];
+                if plane.destination != Destination::Airport(airport_idx) {
+                    return PlaneStepOutcome::Failed(GameOverReason::WrongAirport {
+                        plane: plane.letter(),
+                        airport: airport_idx,
+                    });
+                }
+                if plane.dir != airport.dir {
+                    return PlaneStepOutcome::Failed(GameOverReason::CrashAirportDir {
+                        plane: plane.letter(),
+                        airport: airport_idx,
+                    });
+                }
+                return PlaneStepOutcome::SafeLanding;
+            } else {
+                return PlaneStepOutcome::Failed(GameOverReason::CrashGround {
+                    plane: plane.letter(),
+                });
+            }
+        }
+
+        // Check arena border / exit.
+        if !map.is_inside_strict(plane.pos) {
+            if let Some(exit_idx) = map.exit_at(plane.pos) {
+                if plane.destination != Destination::Exit(exit_idx) {
+                    return PlaneStepOutcome::Failed(GameOverReason::WrongExit {
+                        plane: plane.letter(),
+                        exit: exit_idx,
+                    });
+                }
+                if plane.altitude != EXIT_ALTITUDE {
+                    return PlaneStepOutcome::Failed(GameOverReason::WrongExitAltitude {
+                        plane: plane.letter(),
+                        exit: exit_idx,
+                        altitude: plane.altitude,
+                    });
+                }
+                return PlaneStepOutcome::SafeExit;
+            } else {
+                return PlaneStepOutcome::Failed(GameOverReason::LeftArena {
+                    plane: plane.letter(),
+                });
+            }
+        }
+
+        PlaneStepOutcome::InFlight
+    }
+
+    /// Returns `true` if `plane`'s current deterministic flight plan (including climbs/descents,
+    /// active turns, circling maneuvers, and any queued delayed beacon/airport command) will
+    /// safely land at its destination airport or leave through its destination exit at altitude 9
+    /// without running out of fuel (ignoring collisions with other planes).
+    pub fn is_plane_on_safe_course(&self, plane: &Plane) -> bool {
+        if (plane.on_ground || plane.altitude == 0) && plane.target_altitude <= 0 {
+            return false;
+        }
+        let mut sim = plane.clone();
+        sim.on_ground = false;
+        loop {
+            match Self::advance_plane_one_move(&self.map, &mut sim) {
+                PlaneStepOutcome::InFlight => {}
+                PlaneStepOutcome::SafeExit | PlaneStepOutcome::SafeLanding => return true,
+                PlaneStepOutcome::Failed(_) => return false,
+            }
+        }
+    }
+
     /// Apply a validated command to the specified plane.
     ///
-    /// Outside `--classic` mode, airborne `Unmarked` and `Ignored` planes are automatically
-    /// re-marked when a non-delayed altitude, turn, or circle command changes their flight plan
-    /// (target altitude, effective heading, starting/reversing/stopping a circle, or cancelling
-    /// a delayed command).
+    /// Outside `--classic` mode:
+    /// - When a flight-plan-changing command (immediate or delayed, including ground takeoff
+    ///   clearance) puts the plane on a deterministic safe course to land or exit at the required
+    ///   altitude with sufficient fuel, the plane is automatically set to `PlaneStatus::Ignored`.
+    /// - Otherwise, non-delayed altitude, turn, or circle changes automatically re-mark `Unmarked`
+    ///   and `Ignored` planes (and a delayed command that diverts a previously safe plane off
+    ///   course re-marks it as well). Explicit `Mark`/`Unmark`/`Ignore` commands are always
+    ///   honored as-is.
     pub fn apply_command(
         &mut self,
         plane_letter: char,
@@ -691,33 +869,45 @@ impl GameState {
             )));
         };
 
+        let auto_status = !self.classic_mode;
+
         // Classic BSD `input.c` checks `p.altitude == 0` so a prop launched on an odd tick
         // (holding in `airborne` at altitude 0 until the next even tick) cannot turn, circle,
         // or change mark status before lifting off.
         if plane_snapshot.on_ground || plane_snapshot.altitude == 0 {
-            match cmd {
+            let new_target = match cmd {
                 PlaneCommand::SetAltitude(alt) => {
                     if !(0..=MAX_ALTITUDE).contains(&alt) {
                         return Err(CommandError::new("Altitude must be between 0 and 9"));
                     }
-                    let p = self.find_plane_mut(plane_letter).unwrap();
-                    p.target_altitude = alt;
-                    return Ok(());
+                    alt
                 }
                 PlaneCommand::Climb(delta) => {
                     if !(0..=MAX_ALTITUDE).contains(&delta) {
                         return Err(CommandError::new("Invalid takeoff climb altitude"));
                     }
-                    let p = self.find_plane_mut(plane_letter).unwrap();
-                    p.target_altitude = delta.min(MAX_ALTITUDE);
-                    return Ok(());
+                    delta.min(MAX_ALTITUDE)
                 }
                 _ => {
                     return Err(CommandError::new(
                         "Plane is waiting at airport; can only be told to take off (a0-a9)",
                     ));
                 }
+            };
+            let changed = new_target != plane_snapshot.target_altitude;
+            self.find_plane_mut(plane_letter).unwrap().target_altitude = new_target;
+            if auto_status && changed {
+                let safe = {
+                    let p = self.find_plane(plane_letter).unwrap();
+                    self.is_plane_on_safe_course(p)
+                };
+                self.find_plane_mut(plane_letter).unwrap().status = if safe {
+                    PlaneStatus::Ignored
+                } else {
+                    PlaneStatus::Marked
+                };
             }
+            return Ok(());
         }
 
         // Validate optional delay location (beacon or airport) and flight path first.
@@ -792,69 +982,132 @@ impl GameState {
             _ => None,
         };
 
-        let auto_mark = !self.classic_mode;
-        let p = self.find_plane_mut(plane_letter).unwrap();
-        match cmd {
-            PlaneCommand::SetAltitude(alt) => {
-                if !(0..=MAX_ALTITUDE).contains(&alt) {
-                    return Err(CommandError::new("Altitude must be between 0 and 9"));
-                }
-                if auto_mark && alt != p.target_altitude {
-                    p.status = PlaneStatus::Marked;
-                }
-                p.target_altitude = alt;
-            }
-            PlaneCommand::Climb(delta) => {
-                let next = p.altitude + delta;
-                if next > MAX_ALTITUDE {
-                    return Err(CommandError::new("Cannot climb above 9000 feet"));
-                }
-                if auto_mark && next != p.target_altitude {
-                    p.status = PlaneStatus::Marked;
-                }
-                p.target_altitude = next;
-            }
-            PlaneCommand::Descend(delta) => {
-                let next = p.altitude - delta;
-                if next < 0 {
-                    return Err(CommandError::new("Cannot descend below 0 feet"));
-                }
-                if auto_mark && next != p.target_altitude {
-                    p.status = PlaneStatus::Marked;
-                }
-                p.target_altitude = next;
-            }
-            PlaneCommand::Mark => {
-                p.status = PlaneStatus::Marked;
-            }
-            PlaneCommand::Ignore => {
-                p.status = PlaneStatus::Ignored;
-            }
-            PlaneCommand::Unmark => {
-                p.status = PlaneStatus::Unmarked;
-            }
-            PlaneCommand::Circle { .. }
-            | PlaneCommand::TurnTo { .. }
-            | PlaneCommand::TurnRelative { .. }
-            | PlaneCommand::TurnTowards { .. } => {
-                let action = resolved_heading.unwrap();
-                if let Some((location, _)) = delay_pos {
-                    p.heading_cmd = HeadingCommand::Maintain;
-                    p.delayed = Some(DelayedCommand { location, action });
-                } else {
-                    let current_heading = match p.heading_cmd {
-                        HeadingCommand::Circle(dir)
-                        | HeadingCommand::EnterCircle {
-                            circle_dir: dir, ..
-                        } => HeadingCommand::Circle(dir),
-                        _ => HeadingCommand::TurnTo(p.planned_heading()),
-                    };
-                    let heading_changed = p.delayed.is_some() || action != current_heading;
-                    if auto_mark && heading_changed {
-                        p.status = PlaneStatus::Marked;
+        let was_safe = if auto_status && delay_pos.is_some() {
+            self.is_plane_on_safe_course(&plane_snapshot)
+        } else {
+            false
+        };
+
+        enum StatusUpdate {
+            None,
+            ImmediateChanged,
+            DelayedChanged { was_safe: bool },
+        }
+
+        let status_update = {
+            let p = self.find_plane_mut(plane_letter).unwrap();
+            match cmd {
+                PlaneCommand::SetAltitude(alt) => {
+                    if !(0..=MAX_ALTITUDE).contains(&alt) {
+                        return Err(CommandError::new("Altitude must be between 0 and 9"));
                     }
-                    p.delayed = None;
-                    p.heading_cmd = action;
+                    let changed = alt != p.target_altitude;
+                    p.target_altitude = alt;
+                    if changed {
+                        StatusUpdate::ImmediateChanged
+                    } else {
+                        StatusUpdate::None
+                    }
+                }
+                PlaneCommand::Climb(delta) => {
+                    let next = p.altitude + delta;
+                    if next > MAX_ALTITUDE {
+                        return Err(CommandError::new("Cannot climb above 9000 feet"));
+                    }
+                    let changed = next != p.target_altitude;
+                    p.target_altitude = next;
+                    if changed {
+                        StatusUpdate::ImmediateChanged
+                    } else {
+                        StatusUpdate::None
+                    }
+                }
+                PlaneCommand::Descend(delta) => {
+                    let next = p.altitude - delta;
+                    if next < 0 {
+                        return Err(CommandError::new("Cannot descend below 0 feet"));
+                    }
+                    let changed = next != p.target_altitude;
+                    p.target_altitude = next;
+                    if changed {
+                        StatusUpdate::ImmediateChanged
+                    } else {
+                        StatusUpdate::None
+                    }
+                }
+                PlaneCommand::Mark => {
+                    p.status = PlaneStatus::Marked;
+                    StatusUpdate::None
+                }
+                PlaneCommand::Ignore => {
+                    p.status = PlaneStatus::Ignored;
+                    StatusUpdate::None
+                }
+                PlaneCommand::Unmark => {
+                    p.status = PlaneStatus::Unmarked;
+                    StatusUpdate::None
+                }
+                PlaneCommand::Circle { .. }
+                | PlaneCommand::TurnTo { .. }
+                | PlaneCommand::TurnRelative { .. }
+                | PlaneCommand::TurnTowards { .. } => {
+                    let action = resolved_heading.unwrap();
+                    if let Some((location, _)) = delay_pos {
+                        let new_delayed = DelayedCommand { location, action };
+                        let changed = p.heading_cmd != HeadingCommand::Maintain
+                            || p.delayed != Some(new_delayed);
+                        p.heading_cmd = HeadingCommand::Maintain;
+                        p.delayed = Some(new_delayed);
+                        if changed {
+                            StatusUpdate::DelayedChanged { was_safe }
+                        } else {
+                            StatusUpdate::None
+                        }
+                    } else {
+                        let current_heading = match p.heading_cmd {
+                            HeadingCommand::Circle(dir)
+                            | HeadingCommand::EnterCircle {
+                                circle_dir: dir, ..
+                            } => HeadingCommand::Circle(dir),
+                            _ => HeadingCommand::TurnTo(p.planned_heading()),
+                        };
+                        let heading_changed = p.delayed.is_some() || action != current_heading;
+                        p.delayed = None;
+                        p.heading_cmd = action;
+                        if heading_changed {
+                            StatusUpdate::ImmediateChanged
+                        } else {
+                            StatusUpdate::None
+                        }
+                    }
+                }
+            }
+        };
+
+        if auto_status {
+            match status_update {
+                StatusUpdate::None => {}
+                StatusUpdate::ImmediateChanged => {
+                    let safe = {
+                        let p = self.find_plane(plane_letter).unwrap();
+                        self.is_plane_on_safe_course(p)
+                    };
+                    self.find_plane_mut(plane_letter).unwrap().status = if safe {
+                        PlaneStatus::Ignored
+                    } else {
+                        PlaneStatus::Marked
+                    };
+                }
+                StatusUpdate::DelayedChanged { was_safe } => {
+                    let now_safe = {
+                        let p = self.find_plane(plane_letter).unwrap();
+                        self.is_plane_on_safe_course(p)
+                    };
+                    if now_safe {
+                        self.find_plane_mut(plane_letter).unwrap().status = PlaneStatus::Ignored;
+                    } else if was_safe {
+                        self.find_plane_mut(plane_letter).unwrap().status = PlaneStatus::Marked;
+                    }
                 }
             }
         }
@@ -899,162 +1152,19 @@ impl GameState {
                 continue;
             }
 
-            // Consume fuel.
-            plane.fuel -= 1;
-            if plane.fuel < 0 {
-                let letter = plane.letter();
-                next_airborne.push(plane);
-                abort_reason = Some(GameOverReason::OutOfFuel { plane: letter });
-                break;
-            }
-
-            // Change altitude by at most 1000 feet per movement.
-            if plane.altitude < plane.target_altitude {
-                plane.altitude += 1;
-            } else if plane.altitude > plane.target_altitude {
-                plane.altitude -= 1;
-            }
-
-            // Trigger delayed command when reaching its trigger cell (over the beacon/airport,
-            // or at the holding-pattern entry cell for delayed airport circles).
-            if let Some(delayed) = plane.delayed {
-                let triggered = match (delayed.location, delayed.action) {
-                    (DelayLocation::Airport(idx), HeadingCommand::Circle(circle_dir)) => self
-                        .airport_circle_entry(idx, plane.dir, circle_dir)
-                        .filter(|entry| entry.trigger_pos == plane.pos)
-                        .map(|entry| HeadingCommand::EnterCircle {
-                            dir: entry.entry_dir,
-                            steps: entry.entry_steps,
-                            circle_dir,
-                        }),
-                    (DelayLocation::Beacon(idx), action) => self
-                        .map
-                        .beacons
-                        .get(idx)
-                        .filter(|b| b.pos == plane.pos)
-                        .map(|_| action),
-                    (DelayLocation::Airport(idx), action) => self
-                        .map
-                        .airports
-                        .get(idx)
-                        .filter(|a| a.pos == plane.pos)
-                        .map(|_| action),
-                };
-                if let Some(next_cmd) = triggered {
-                    plane.heading_cmd = next_cmd;
-                    plane.delayed = None;
-                    if plane.status == PlaneStatus::Unmarked {
-                        plane.status = PlaneStatus::Marked;
-                    }
-                }
-            }
-
-            // Update heading (max 90 degrees per movement).
-            match plane.heading_cmd {
-                HeadingCommand::Maintain => {}
-                HeadingCommand::TurnTo(target) => {
-                    plane.dir = plane.dir.step_toward(target);
-                    if plane.dir == target {
-                        plane.heading_cmd = HeadingCommand::Maintain;
-                    }
-                }
-                HeadingCommand::Circle(CircleDir::Left) => {
-                    plane.dir = plane.dir.turn_ccw(2);
-                }
-                HeadingCommand::Circle(CircleDir::Right) => {
-                    plane.dir = plane.dir.turn_cw(2);
-                }
-                HeadingCommand::EnterCircle {
-                    dir,
-                    steps,
-                    circle_dir,
-                } => {
-                    plane.dir = plane.dir.step_toward(dir);
-                    if steps <= 1 {
-                        plane.heading_cmd = HeadingCommand::Circle(circle_dir);
-                    } else {
-                        plane.heading_cmd = HeadingCommand::EnterCircle {
-                            dir,
-                            steps: steps - 1,
-                            circle_dir,
-                        };
-                    }
-                }
-            }
-
-            // Advance position.
-            let (dx, dy) = plane.dir.delta();
-            plane.pos.x += dx;
-            plane.pos.y += dy;
-
-            // Check landing / ground crash.
-            if plane.altitude == 0 {
-                if let Some(airport_idx) = self.map.airport_at(plane.pos) {
-                    let airport = &self.map.airports[airport_idx];
-                    if plane.destination != Destination::Airport(airport_idx) {
-                        let letter = plane.letter();
-                        next_airborne.push(plane);
-                        abort_reason = Some(GameOverReason::WrongAirport {
-                            plane: letter,
-                            airport: airport_idx,
-                        });
-                        break;
-                    }
-                    if plane.dir != airport.dir {
-                        let letter = plane.letter();
-                        next_airborne.push(plane);
-                        abort_reason = Some(GameOverReason::CrashAirportDir {
-                            plane: letter,
-                            airport: airport_idx,
-                        });
-                        break;
-                    }
-                    // Safe landing!
-                    self.record_safe_plane();
-                    continue;
-                } else {
-                    let letter = plane.letter();
+            match Self::advance_plane_one_move(&self.map, &mut plane) {
+                PlaneStepOutcome::InFlight => {
                     next_airborne.push(plane);
-                    abort_reason = Some(GameOverReason::CrashGround { plane: letter });
+                }
+                PlaneStepOutcome::SafeLanding | PlaneStepOutcome::SafeExit => {
+                    self.record_safe_plane();
+                }
+                PlaneStepOutcome::Failed(reason) => {
+                    next_airborne.push(plane);
+                    abort_reason = Some(reason);
                     break;
                 }
             }
-
-            // Check arena border / exit.
-            if !self.map.is_inside_strict(plane.pos) {
-                if let Some(exit_idx) = self.map.exit_at(plane.pos) {
-                    if plane.destination != Destination::Exit(exit_idx) {
-                        let letter = plane.letter();
-                        next_airborne.push(plane);
-                        abort_reason = Some(GameOverReason::WrongExit {
-                            plane: letter,
-                            exit: exit_idx,
-                        });
-                        break;
-                    }
-                    if plane.altitude != EXIT_ALTITUDE {
-                        let letter = plane.letter();
-                        let altitude = plane.altitude;
-                        next_airborne.push(plane);
-                        abort_reason = Some(GameOverReason::WrongExitAltitude {
-                            plane: letter,
-                            exit: exit_idx,
-                            altitude,
-                        });
-                        break;
-                    }
-                    // Safe exit!
-                    self.record_safe_plane();
-                    continue;
-                } else {
-                    let letter = plane.letter();
-                    next_airborne.push(plane);
-                    abort_reason = Some(GameOverReason::LeftArena { plane: letter });
-                    break;
-                }
-            }
-
-            next_airborne.push(plane);
         }
 
         next_airborne.extend(airborne_iter);

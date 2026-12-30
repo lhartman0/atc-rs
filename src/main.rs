@@ -19,7 +19,7 @@ fn print_usage(prog: &str) {
          \x20 -l               List available games (first is default) and exit\n\
          \x20 -s, -t           Print high-score table and exit\n\
          \x20 -p               Print data directory path and exit\n\
-         \x20 -c, --classic    Use original BSD rules (no live beacons, airport delays, auto-marking, or command highlighting)\n\
+         \x20 -c, --classic    Use original BSD rules (no live beacons, airport delays, auto-mark/ignore, or command highlighting)\n\
          \x20 -H, --highlight  Highlight flight paths, circling orbits, and targets\n\
          \x20 -g, -f <game>    Play the named game (or path to a custom map file)\n\
          \x20 -r <seed>        Set deterministic random seed",
