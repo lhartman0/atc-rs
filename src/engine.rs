@@ -3,8 +3,8 @@ use std::fmt;
 use crate::map::{AirspaceMap, Beacon, MAX_OBJECTS};
 use crate::rng::Rng;
 use crate::types::{
-    CircleDir, Coord, DelayedCommand, Destination, Direction, HeadingCommand, NavTarget, PlaneKind,
-    PlaneStatus,
+    AirportCircleEntry, CircleDir, Coord, DelayLocation, DelayedCommand, Destination, Direction,
+    HeadingCommand, NavTarget, PlaneKind, PlaneStatus, MAX_DIR,
 };
 
 pub const MAX_ALTITUDE: i32 = 9;
@@ -88,7 +88,7 @@ impl Plane {
     /// Effective heading the plane will have once any current immediate turn completes.
     pub fn planned_heading(&self) -> Direction {
         match self.heading_cmd {
-            HeadingCommand::TurnTo(d) => d,
+            HeadingCommand::TurnTo(d) | HeadingCommand::EnterCircle { dir: d, .. } => d,
             _ => self.dir,
         }
     }
@@ -101,17 +101,33 @@ impl Plane {
 
         if let Some(delayed) = self.delayed {
             let act = match delayed.action {
-                HeadingCommand::Circle(CircleDir::Left) => "Circle L".to_string(),
-                HeadingCommand::Circle(CircleDir::Right) => "Circle".to_string(),
+                HeadingCommand::Circle(CircleDir::Left)
+                | HeadingCommand::EnterCircle {
+                    circle_dir: CircleDir::Left,
+                    ..
+                } => "Circle L".to_string(),
+                HeadingCommand::Circle(CircleDir::Right)
+                | HeadingCommand::EnterCircle {
+                    circle_dir: CircleDir::Right,
+                    ..
+                } => "Circle".to_string(),
                 HeadingCommand::TurnTo(d) => format!("{}", d.degrees()),
                 HeadingCommand::Maintain => String::new(),
             };
-            return format!("{} @ b{}", act, delayed.beacon);
+            return format!("{} @ {}", act, delayed.location);
         }
 
         match self.heading_cmd {
-            HeadingCommand::Circle(CircleDir::Left) => "Circle L".to_string(),
-            HeadingCommand::Circle(CircleDir::Right) => "Circle".to_string(),
+            HeadingCommand::Circle(CircleDir::Left)
+            | HeadingCommand::EnterCircle {
+                circle_dir: CircleDir::Left,
+                ..
+            } => "Circle L".to_string(),
+            HeadingCommand::Circle(CircleDir::Right)
+            | HeadingCommand::EnterCircle {
+                circle_dir: CircleDir::Right,
+                ..
+            } => "Circle".to_string(),
             HeadingCommand::TurnTo(d) => format!("{}", d.degrees()),
             HeadingCommand::Maintain => {
                 if self.status == PlaneStatus::Marked {
@@ -232,20 +248,20 @@ pub enum PlaneCommand {
     Unmark,
     Circle {
         dir: CircleDir,
-        at_beacon: Option<usize>,
+        at: Option<DelayLocation>,
     },
     TurnTo {
         dir: Direction,
-        at_beacon: Option<usize>,
+        at: Option<DelayLocation>,
     },
     TurnRelative {
         clockwise: bool,
         steps: u8,
-        at_beacon: Option<usize>,
+        at: Option<DelayLocation>,
     },
     TurnTowards {
         target: NavTarget,
-        at_beacon: Option<usize>,
+        at: Option<DelayLocation>,
     },
 }
 
@@ -326,7 +342,8 @@ impl GameState {
         }
     }
 
-    /// Enable or disable classic BSD rules (disables earned live beacons and auto-marking on flight commands).
+    /// Enable or disable classic BSD rules (disables earned live beacons, auto-marking on flight
+    /// commands, and delayed airport commands).
     pub fn with_classic_mode(mut self, classic: bool) -> Self {
         self.classic_mode = classic;
         self
@@ -612,6 +629,50 @@ impl GameState {
         }
     }
 
+    /// Compute the holding-pattern entry plan for a delayed circle command at `airport_idx`.
+    ///
+    /// Returns the trigger cell along the plane's flight path and the 1- or 2-step straight entry
+    /// leg (`<= 90°` turn) that joins the unique 4-cell `circle_dir` holding pattern lined up to
+    /// pass over the airport in `airport.dir` (the safe landing heading).
+    pub fn airport_circle_entry(
+        &self,
+        airport_idx: usize,
+        approach_dir: Direction,
+        circle_dir: CircleDir,
+    ) -> Option<AirportCircleEntry> {
+        let airport = self.map.airports.get(airport_idx)?;
+        let r = airport.dir;
+        let r_out = match circle_dir {
+            CircleDir::Right => r.turn_cw(2),
+            CircleDir::Left => r.turn_ccw(2),
+        };
+        let r_back = r.turn_cw(4);
+        let r_in = r_out.turn_cw(4);
+
+        let (rx, ry) = r.delta();
+        let (ox, oy) = r_out.delta();
+        let a = airport.pos;
+
+        let delta = match circle_dir {
+            CircleDir::Right => (approach_dir.index() + MAX_DIR - r.index()) % MAX_DIR,
+            CircleDir::Left => (r.index() + MAX_DIR - approach_dir.index()) % MAX_DIR,
+        };
+
+        let (trigger_pos, entry_dir, entry_steps) = match delta {
+            0..=4 => (a, r_out, 1),
+            5 => (Coord::new(a.x + ox + rx, a.y + oy + ry), r_back, 2),
+            6 => (Coord::new(a.x + ox, a.y + oy), r_back, 1),
+            7 => (Coord::new(a.x + ox - rx, a.y + oy - ry), r_in, 1),
+            _ => unreachable!(),
+        };
+
+        Some(AirportCircleEntry {
+            trigger_pos,
+            entry_dir,
+            entry_steps,
+        })
+    }
+
     /// Apply a validated command to the specified plane.
     ///
     /// Outside `--classic` mode, airborne `Unmarked` and `Ignored` planes are automatically
@@ -659,33 +720,49 @@ impl GameState {
             }
         }
 
-        // Validate optional beacon delay index and flight path first.
-        let beacon_pos = match &cmd {
-            PlaneCommand::Circle {
-                at_beacon: Some(b), ..
-            }
-            | PlaneCommand::TurnTo {
-                at_beacon: Some(b), ..
-            }
-            | PlaneCommand::TurnRelative {
-                at_beacon: Some(b), ..
-            }
-            | PlaneCommand::TurnTowards {
-                at_beacon: Some(b), ..
-            } => {
-                let pos = self
-                    .map
-                    .beacons
-                    .get(*b)
-                    .map(|beacon| beacon.pos)
-                    .ok_or_else(|| CommandError::new(format!("No beacon #{}", b)))?;
+        // Validate optional delay location (beacon or airport) and flight path first.
+        let delay_pos = match &cmd {
+            PlaneCommand::Circle { at: Some(loc), .. }
+            | PlaneCommand::TurnTo { at: Some(loc), .. }
+            | PlaneCommand::TurnRelative { at: Some(loc), .. }
+            | PlaneCommand::TurnTowards { at: Some(loc), .. } => {
+                if self.classic_mode && matches!(loc, DelayLocation::Airport(_)) {
+                    return Err(CommandError::new(
+                        "Delayed airport commands are disabled in classic mode",
+                    ));
+                }
+                let pos = self.resolve_nav_target(loc.to_nav_target())?;
                 if !plane_snapshot
                     .dir
                     .is_in_flight_path(plane_snapshot.pos, pos)
                 {
-                    return Err(CommandError::new("Beacon is not in flight path"));
+                    let label = match loc {
+                        DelayLocation::Beacon(_) => "Beacon",
+                        DelayLocation::Airport(_) => "Airport",
+                    };
+                    return Err(CommandError::new(format!(
+                        "{} is not in flight path",
+                        label
+                    )));
                 }
-                Some((*b, pos))
+                if let PlaneCommand::Circle {
+                    dir,
+                    at: Some(DelayLocation::Airport(idx)),
+                } = &cmd
+                {
+                    if let Some(entry) = self.airport_circle_entry(*idx, plane_snapshot.dir, *dir) {
+                        if plane_snapshot.pos != entry.trigger_pos
+                            && !plane_snapshot
+                                .dir
+                                .is_in_flight_path(plane_snapshot.pos, entry.trigger_pos)
+                        {
+                            return Err(CommandError::new(
+                                "Too close to airport to enter holding pattern",
+                            ));
+                        }
+                    }
+                }
+                Some((*loc, pos))
             }
             _ => None,
         };
@@ -707,7 +784,7 @@ impl GameState {
             }
             PlaneCommand::TurnTowards { target, .. } => {
                 let target_pos = self.resolve_nav_target(*target)?;
-                let origin_pos = beacon_pos.map(|(_, pos)| pos).unwrap_or(plane_snapshot.pos);
+                let origin_pos = delay_pos.map(|(_, pos)| pos).unwrap_or(plane_snapshot.pos);
                 let dir = Direction::towards(origin_pos, target_pos)
                     .ok_or_else(|| CommandError::new("Plane is already at the target location"))?;
                 Some(HeadingCommand::TurnTo(dir))
@@ -761,15 +838,15 @@ impl GameState {
             | PlaneCommand::TurnRelative { .. }
             | PlaneCommand::TurnTowards { .. } => {
                 let action = resolved_heading.unwrap();
-                if let Some((b_idx, _)) = beacon_pos {
+                if let Some((location, _)) = delay_pos {
                     p.heading_cmd = HeadingCommand::Maintain;
-                    p.delayed = Some(DelayedCommand {
-                        beacon: b_idx,
-                        action,
-                    });
+                    p.delayed = Some(DelayedCommand { location, action });
                 } else {
                     let current_heading = match p.heading_cmd {
-                        HeadingCommand::Circle(dir) => HeadingCommand::Circle(dir),
+                        HeadingCommand::Circle(dir)
+                        | HeadingCommand::EnterCircle {
+                            circle_dir: dir, ..
+                        } => HeadingCommand::Circle(dir),
                         _ => HeadingCommand::TurnTo(p.planned_heading()),
                     };
                     let heading_changed = p.delayed.is_some() || action != current_heading;
@@ -838,15 +915,36 @@ impl GameState {
                 plane.altitude -= 1;
             }
 
-            // Trigger delayed beacon command when directly over that beacon.
+            // Trigger delayed command when reaching its trigger cell (over the beacon/airport,
+            // or at the holding-pattern entry cell for delayed airport circles).
             if let Some(delayed) = plane.delayed {
-                if let Some(beacon) = self.map.beacons.get(delayed.beacon) {
-                    if plane.pos == beacon.pos {
-                        plane.heading_cmd = delayed.action;
-                        plane.delayed = None;
-                        if plane.status == PlaneStatus::Unmarked {
-                            plane.status = PlaneStatus::Marked;
-                        }
+                let triggered = match (delayed.location, delayed.action) {
+                    (DelayLocation::Airport(idx), HeadingCommand::Circle(circle_dir)) => self
+                        .airport_circle_entry(idx, plane.dir, circle_dir)
+                        .filter(|entry| entry.trigger_pos == plane.pos)
+                        .map(|entry| HeadingCommand::EnterCircle {
+                            dir: entry.entry_dir,
+                            steps: entry.entry_steps,
+                            circle_dir,
+                        }),
+                    (DelayLocation::Beacon(idx), action) => self
+                        .map
+                        .beacons
+                        .get(idx)
+                        .filter(|b| b.pos == plane.pos)
+                        .map(|_| action),
+                    (DelayLocation::Airport(idx), action) => self
+                        .map
+                        .airports
+                        .get(idx)
+                        .filter(|a| a.pos == plane.pos)
+                        .map(|_| action),
+                };
+                if let Some(next_cmd) = triggered {
+                    plane.heading_cmd = next_cmd;
+                    plane.delayed = None;
+                    if plane.status == PlaneStatus::Unmarked {
+                        plane.status = PlaneStatus::Marked;
                     }
                 }
             }
@@ -865,6 +963,22 @@ impl GameState {
                 }
                 HeadingCommand::Circle(CircleDir::Right) => {
                     plane.dir = plane.dir.turn_cw(2);
+                }
+                HeadingCommand::EnterCircle {
+                    dir,
+                    steps,
+                    circle_dir,
+                } => {
+                    plane.dir = plane.dir.step_toward(dir);
+                    if steps <= 1 {
+                        plane.heading_cmd = HeadingCommand::Circle(circle_dir);
+                    } else {
+                        plane.heading_cmd = HeadingCommand::EnterCircle {
+                            dir,
+                            steps: steps - 1,
+                            circle_dir,
+                        };
+                    }
                 }
             }
 

@@ -198,6 +198,23 @@ pub enum HeadingCommand {
     Maintain,
     TurnTo(Direction),
     Circle(CircleDir),
+    /// Straight entry leg of `steps` moves along `dir` before transitioning to `Circle(circle_dir)`.
+    EnterCircle {
+        dir: Direction,
+        steps: u8,
+        circle_dir: CircleDir,
+    },
+}
+
+/// Entry plan for joining a runway-aligned 4-cell holding pattern at an airport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AirportCircleEntry {
+    /// Grid cell along the plane's flight path where the holding-pattern entry begins.
+    pub trigger_pos: Coord,
+    /// Heading flown for the entry leg (always within 90 degrees of the approach heading).
+    pub entry_dir: Direction,
+    /// Number of straight moves in `entry_dir` (1 or 2) before engaging `HeadingCommand::Circle`.
+    pub entry_steps: u8,
 }
 
 /// Navigation target referenced by `tt` (turn towards) commands.
@@ -208,9 +225,34 @@ pub enum NavTarget {
     Exit(usize),
 }
 
-/// A maneuver queued to trigger when the plane passes over a beacon.
+/// Location at which a delayed maneuver (`@b<n>` / `@a<n>`) triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DelayLocation {
+    Beacon(usize),
+    Airport(usize),
+}
+
+impl DelayLocation {
+    pub const fn to_nav_target(self) -> NavTarget {
+        match self {
+            Self::Beacon(idx) => NavTarget::Beacon(idx),
+            Self::Airport(idx) => NavTarget::Airport(idx),
+        }
+    }
+}
+
+impl fmt::Display for DelayLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Beacon(n) => write!(f, "b{}", n),
+            Self::Airport(n) => write!(f, "a{}", n),
+        }
+    }
+}
+
+/// A maneuver queued to trigger when the plane passes over a beacon or airport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelayedCommand {
-    pub beacon: usize,
+    pub location: DelayLocation,
     pub action: HeadingCommand,
 }
