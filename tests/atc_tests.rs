@@ -7,11 +7,11 @@ use atc_rs::engine::{
 };
 use atc_rs::map::{builtin_game_names, load_builtin_map, parse_map, BUILTIN_GAMES};
 use atc_rs::rng::Rng;
-use atc_rs::score::{format_score_table, load_scores, record_score, ScoreEntry};
+use atc_rs::score::{finish_game, format_score_table, load_scores, record_score, ScoreEntry};
 use atc_rs::types::{
     CircleDir, Coord, Destination, Direction, HeadingCommand, NavTarget, PlaneKind, PlaneStatus,
 };
-use atc_rs::ui::{render_radar_plain, screen_to_radar_coord};
+use atc_rs::ui::{render_radar_plain, screen_to_radar_coord, RunResult};
 
 #[test]
 fn all_15_classic_bsd_maps_parse_and_validate() {
@@ -1583,4 +1583,236 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
         ));
     }
     assert!(!full.try_spawn_plane());
+}
+
+fn temp_score_path(label: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut p = std::env::temp_dir();
+    p.push(format!(
+        "atc_rs_exit_test_{}_{}_{}.tsv",
+        label,
+        std::process::id(),
+        nanos
+    ));
+    let _ = std::fs::remove_file(&p);
+    p
+}
+
+#[test]
+fn finish_game_records_score_and_prints_regular_scoreboard() {
+    let path = temp_score_path("official");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+
+    finish_game(
+        "default",
+        true,
+        RunResult {
+            safe_planes: 7,
+            time_ticks: 140,
+            real_secs: 95,
+            beacons_added: 0,
+            score_game_name: "default".to_string(),
+            quit_early: false,
+            reason: Some("Plane 'a' ran out of fuel.".to_string()),
+        },
+        &path,
+        "alice".to_string(),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(stderr.is_empty());
+
+    let expected_table = format_score_table(&load_scores(&path));
+    assert_eq!(
+        stdout,
+        format!(
+            "Plane 'a' ran out of fuel.\nGame 'default': 7 plane(s) safe in 140 ticks.\n\n{}",
+            expected_table
+        )
+    );
+    assert!(stdout.contains("Name"));
+    assert!(stdout.contains("alice"));
+    assert!(stdout.contains("1:35"));
+
+    // Second run with beacons added prints beacon summary and both ranked entries.
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    finish_game(
+        "default",
+        true,
+        RunResult {
+            safe_planes: 12,
+            time_ticks: 210,
+            real_secs: 185,
+            beacons_added: 2,
+            score_game_name: "default+2b".to_string(),
+            quit_early: false,
+            reason: None,
+        },
+        &path,
+        "bob".to_string(),
+        &mut out2,
+        &mut err2,
+    )
+    .unwrap();
+
+    let stdout2 = String::from_utf8(out2).unwrap();
+    assert!(err2.is_empty());
+    assert!(stdout2
+        .starts_with("Game 'default': 12 plane(s) safe in 210 ticks (2 beacon(s) added).\n\n"));
+    assert!(stdout2.ends_with(&format_score_table(&load_scores(&path))));
+    assert!(stdout2.contains("default+2b"));
+    assert!(stdout2.find("bob").unwrap() < stdout2.find("alice").unwrap());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn finish_game_records_early_quit_on_official_map_and_skips_custom_map() {
+    let path = temp_score_path("early_quit_and_custom");
+
+    // Custom map with no prior scores does not record and prints empty scoreboard message.
+    let mut out_empty = Vec::new();
+    let mut err_empty = Vec::new();
+    finish_game(
+        "custom",
+        false,
+        RunResult {
+            safe_planes: 99,
+            time_ticks: 10,
+            real_secs: 5,
+            beacons_added: 0,
+            score_game_name: "custom".to_string(),
+            quit_early: false,
+            reason: None,
+        },
+        &path,
+        "tester".to_string(),
+        &mut out_empty,
+        &mut err_empty,
+    )
+    .unwrap();
+
+    let stdout_empty = String::from_utf8(out_empty).unwrap();
+    assert!(err_empty.is_empty());
+    assert_eq!(
+        stdout_empty,
+        "Game 'custom': 99 plane(s) safe in 10 ticks.\n\nNo scores recorded yet.\n"
+    );
+    assert!(load_scores(&path).is_empty());
+
+    // Early quit on an official map records the score and prints it on the scoreboard.
+    let mut out_quit = Vec::new();
+    let mut err_quit = Vec::new();
+    finish_game(
+        "default",
+        true,
+        RunResult {
+            safe_planes: 3,
+            time_ticks: 50,
+            real_secs: 30,
+            beacons_added: 0,
+            score_game_name: "default".to_string(),
+            quit_early: true,
+            reason: None,
+        },
+        &path,
+        "quitter".to_string(),
+        &mut out_quit,
+        &mut err_quit,
+    )
+    .unwrap();
+
+    let stdout_quit = String::from_utf8(out_quit).unwrap();
+    assert!(err_quit.is_empty());
+    let expected_table = format_score_table(&load_scores(&path));
+    assert_eq!(
+        stdout_quit,
+        format!(
+            "Game 'default': 3 plane(s) safe in 50 ticks.\n\n{}",
+            expected_table
+        )
+    );
+    assert!(stdout_quit.contains("quitter"));
+    assert_eq!(load_scores(&path).len(), 1);
+
+    // Exiting a custom map still prints existing official scores without adding the custom run.
+    let mut out_custom = Vec::new();
+    let mut err_custom = Vec::new();
+    finish_game(
+        "custom",
+        false,
+        RunResult {
+            safe_planes: 99,
+            time_ticks: 10,
+            real_secs: 5,
+            beacons_added: 0,
+            score_game_name: "custom".to_string(),
+            quit_early: false,
+            reason: None,
+        },
+        &path,
+        "tester".to_string(),
+        &mut out_custom,
+        &mut err_custom,
+    )
+    .unwrap();
+
+    let stdout_custom = String::from_utf8(out_custom).unwrap();
+    assert!(err_custom.is_empty());
+    assert!(stdout_custom.contains("quitter"));
+    assert!(!stdout_custom.contains("tester"));
+    assert_eq!(load_scores(&path).len(), 1);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn finish_game_warns_and_still_prints_scoreboard_if_save_fails() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir_path = std::env::temp_dir().join(format!(
+        "atc_rs_exit_test_dir_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(&dir_path).unwrap();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    finish_game(
+        "default",
+        true,
+        RunResult {
+            safe_planes: 4,
+            time_ticks: 80,
+            real_secs: 45,
+            beacons_added: 0,
+            score_game_name: "default".to_string(),
+            quit_early: false,
+            reason: None,
+        },
+        &dir_path,
+        "alice".to_string(),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(stderr.contains("Warning: could not save score:"));
+    assert!(stdout.ends_with("No scores recorded yet.\n"));
+
+    let _ = std::fs::remove_dir(&dir_path);
 }

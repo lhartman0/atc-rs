@@ -1,7 +1,9 @@
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+use crate::ui::RunResult;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScoreEntry {
@@ -139,4 +141,56 @@ pub fn format_score_table(entries: &[ScoreEntry]) -> String {
         ));
     }
     out
+}
+
+/// Print the end-of-game summary, record the score for official games,
+/// and print the regular high-score table.
+pub fn finish_game<W: Write, E: Write>(
+    game_name: &str,
+    is_official: bool,
+    res: RunResult,
+    score_path: &Path,
+    username: String,
+    out: &mut W,
+    err_out: &mut E,
+) -> io::Result<()> {
+    if let Some(reason) = &res.reason {
+        writeln!(out, "{}", reason)?;
+    }
+    if res.beacons_added > 0 {
+        writeln!(
+            out,
+            "Game '{}': {} plane(s) safe in {} ticks ({} beacon(s) added).",
+            game_name, res.safe_planes, res.time_ticks, res.beacons_added
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Game '{}': {} plane(s) safe in {} ticks.",
+            game_name, res.safe_planes, res.time_ticks
+        )?;
+    }
+
+    let scores = if is_official {
+        let entry = ScoreEntry {
+            user: username,
+            game: res.score_game_name,
+            safe_planes: res.safe_planes,
+            time_ticks: res.time_ticks,
+            real_secs: res.real_secs,
+        };
+        match record_score(score_path, entry) {
+            Ok(entries) => entries,
+            Err(err) => {
+                let _ = writeln!(err_out, "Warning: could not save score: {}", err);
+                load_scores(score_path)
+            }
+        }
+    } else {
+        load_scores(score_path)
+    };
+
+    writeln!(out)?;
+    write!(out, "{}", format_score_table(&scores))?;
+    Ok(())
 }
