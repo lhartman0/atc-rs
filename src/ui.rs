@@ -13,7 +13,7 @@ use crossterm::style::{
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 
 use crate::command::{CommandInput, SubmitOutcome};
-use crate::engine::{GameState, Plane, PlaneCommand};
+use crate::engine::{BeaconSwapError, GameState, Plane, PlaneCommand};
 use crate::map::{AirspaceMap, MAX_OBJECTS};
 use crate::types::{
     CircleDir, Coord, Destination, Direction, HeadingCommand, NavTarget, PlaneStatus,
@@ -51,6 +51,7 @@ impl Drop for TerminalGuard {
 struct BeaconCursor {
     active: bool,
     pos: Coord,
+    swap_source: Option<usize>,
 }
 
 impl BeaconCursor {
@@ -60,6 +61,7 @@ impl BeaconCursor {
         Self {
             active: false,
             pos: Coord::new(x, y),
+            swap_source: None,
         }
     }
 
@@ -69,6 +71,7 @@ impl BeaconCursor {
     }
 
     fn activate<W: Write>(&mut self, stdout: &mut W) -> io::Result<()> {
+        self.swap_source = None;
         if !self.active {
             self.active = true;
             queue!(stdout, EnableMouseCapture)?;
@@ -77,6 +80,7 @@ impl BeaconCursor {
     }
 
     fn deactivate<W: Write>(&mut self, stdout: &mut W) -> io::Result<()> {
+        self.swap_source = None;
         if self.active {
             self.active = false;
             queue!(stdout, DisableMouseCapture)?;
@@ -112,6 +116,7 @@ enum CellStyle {
     PreviewLine,
     Exit,
     Beacon,
+    BeaconSwapSelected,
     Airport,
     ExistingTarget,
     PreviewTarget,
@@ -806,6 +811,105 @@ fn step_with_notifications(state: &mut GameState, last_status: &mut String) {
     }
 }
 
+fn complete_beacon_swap<W: Write>(
+    src: usize,
+    dst: usize,
+    state: &mut GameState,
+    input: &mut CommandInput,
+    cursor: &mut BeaconCursor,
+    last_status: &mut String,
+    stdout: &mut W,
+) -> io::Result<()> {
+    match state.swap_beacons(src, dst) {
+        Ok(()) => {
+            cursor.deactivate(stdout)?;
+            input.clear();
+            *last_status = format!("Swapped beacons *{} <-> *{}", src, dst);
+        }
+        Err(err) => {
+            input.set_error(err.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn activate_cursor_cell<W: Write>(
+    target: Coord,
+    state: &mut GameState,
+    input: &mut CommandInput,
+    cursor: &mut BeaconCursor,
+    last_status: &mut String,
+    stdout: &mut W,
+) -> io::Result<()> {
+    let clicked_beacon = state.map.beacon_at(target);
+    if let Some(src) = cursor.swap_source {
+        if let Some(dst) = clicked_beacon {
+            if dst == src {
+                cursor.swap_source = None;
+                input.error_message = None;
+                return Ok(());
+            }
+            return complete_beacon_swap(src, dst, state, input, cursor, last_status, stdout);
+        }
+        input.set_error(format!(
+            "Select another beacon or press 0-9 to swap with *{}",
+            src
+        ));
+        return Ok(());
+    }
+
+    if let Some(idx) = clicked_beacon {
+        if state.can_swap_beacons().is_ok() {
+            cursor.swap_source = Some(idx);
+            input.error_message = None;
+            return Ok(());
+        }
+    }
+
+    match state.place_beacon(target) {
+        Ok(idx) => {
+            cursor.deactivate(stdout)?;
+            input.clear();
+            *last_status = format!("Placed beacon *{} at ({}, {})", idx, target.x, target.y);
+        }
+        Err(err) => {
+            input.set_error(err.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn handle_cursor_digit<W: Write>(
+    digit: usize,
+    state: &mut GameState,
+    input: &mut CommandInput,
+    cursor: &mut BeaconCursor,
+    last_status: &mut String,
+    stdout: &mut W,
+) -> io::Result<()> {
+    if let Err(err) = state.can_swap_beacons() {
+        input.set_error(err.to_string());
+        return Ok(());
+    }
+
+    if let Some(src) = cursor.swap_source {
+        return complete_beacon_swap(src, digit, state, input, cursor, last_status, stdout);
+    }
+
+    if let Some(src) = state.map.beacon_at(cursor.pos) {
+        return complete_beacon_swap(src, digit, state, input, cursor, last_status, stdout);
+    }
+
+    if let Some(beacon) = state.map.beacons.get(digit) {
+        cursor.pos = beacon.pos;
+        cursor.swap_source = Some(digit);
+        input.error_message = None;
+    } else {
+        input.set_error(BeaconSwapError::InvalidBeacon(digit).to_string());
+    }
+    Ok(())
+}
+
 fn handle_mouse<W: Write>(
     mouse: MouseEvent,
     state: &mut GameState,
@@ -823,17 +927,7 @@ fn handle_mouse<W: Write>(
     if state.map.is_inside_strict(target) {
         cursor.pos = target;
     }
-    match state.place_beacon(target) {
-        Ok(idx) => {
-            cursor.deactivate(stdout)?;
-            input.clear();
-            *last_status = format!("Placed beacon *{} at ({}, {})", idx, target.x, target.y);
-        }
-        Err(err) => {
-            input.set_error(err.to_string());
-        }
-    }
-    Ok(())
+    activate_cursor_cell(target, state, input, cursor, last_status, stdout)
 }
 
 /// Returns `true` if the user confirmed quitting.
@@ -904,6 +998,10 @@ fn handle_key<W: Write>(
                 cursor.deactivate(stdout)?;
                 input.clear();
             }
+            KeyCode::Backspace => {
+                cursor.swap_source = None;
+                input.error_message = None;
+            }
             KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
                 cursor.move_by(&state.map, 0, -1);
                 input.error_message = None;
@@ -920,30 +1018,24 @@ fn handle_key<W: Write>(
                 cursor.move_by(&state.map, 1, 0);
                 input.error_message = None;
             }
-            KeyCode::Enter | KeyCode::Char(' ') => match state.place_beacon(cursor.pos) {
-                Ok(idx) => {
-                    cursor.deactivate(stdout)?;
-                    input.clear();
-                    *last_status = format!(
-                        "Placed beacon *{} at ({}, {})",
-                        idx, cursor.pos.x, cursor.pos.y
-                    );
-                }
-                Err(err) => {
-                    input.set_error(err.to_string());
-                }
-            },
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                activate_cursor_cell(cursor.pos, state, input, cursor, last_status, stdout)?;
+            }
+            KeyCode::Char(ch) if ch.is_ascii_digit() => {
+                let digit = (ch as u8 - b'0') as usize;
+                handle_cursor_digit(digit, state, input, cursor, last_status, stdout)?;
+            }
             _ => {}
         }
         return Ok(false);
     }
 
-    // Enter beacon-placement mode when command prompt is empty (unless classic mode).
+    // Enter beacon cursor mode when command prompt is empty (unless classic mode).
     if !state.classic_mode
         && input.is_empty()
         && matches!(key.code, KeyCode::Tab | KeyCode::Char('*'))
     {
-        match state.can_enter_beacon_mode() {
+        match state.can_open_beacon_cursor() {
             Ok(()) => {
                 input.clear();
                 cursor.activate(stdout)?;
@@ -1064,19 +1156,52 @@ fn draw_screen_with_size<W: Write>(
     let selected_plane = highlighted_plane(state, input, cursor, confirm_quit);
     let preview = command_preview(state, input, cursor, confirm_quit, options);
     let mut grid = build_radar_cells(state, selected_plane, &preview);
-    if cursor.active && map.is_in_bounds(cursor.pos) {
-        let cx = cursor.pos.x as usize;
-        let cy = cursor.pos.y as usize;
-        if state.validate_beacon_pos(cursor.pos).is_ok() {
-            let next_digit = char::from_digit(map.beacons.len() as u32, 10).unwrap_or('?');
-            grid[cy][cx] = RadarCell::new('*', next_digit, CellStyle::CursorValid);
-        } else {
-            let existing = grid[cy][cx];
-            grid[cy][cx] = RadarCell::new(
-                existing.chars[0],
-                existing.chars[1],
-                CellStyle::CursorInvalid,
-            );
+    let can_place = state.can_enter_beacon_mode().is_ok();
+    let can_swap = state.can_swap_beacons().is_ok();
+    if cursor.active {
+        if let Some(src) = cursor.swap_source {
+            if let Some(beacon) = map.beacons.get(src) {
+                if map.is_in_bounds(beacon.pos) {
+                    let digit = char::from_digit(src as u32, 10).unwrap_or('?');
+                    grid[beacon.pos.y as usize][beacon.pos.x as usize] =
+                        RadarCell::new('*', digit, CellStyle::BeaconSwapSelected);
+                }
+            }
+        }
+        if map.is_in_bounds(cursor.pos) {
+            let cx = cursor.pos.x as usize;
+            let cy = cursor.pos.y as usize;
+            if let Some(idx) = map.beacon_at(cursor.pos) {
+                if can_swap {
+                    let digit = char::from_digit(idx as u32, 10).unwrap_or('?');
+                    let style = if cursor.swap_source == Some(idx) {
+                        CellStyle::BeaconSwapSelected
+                    } else {
+                        CellStyle::CursorValid
+                    };
+                    grid[cy][cx] = RadarCell::new('*', digit, style);
+                } else {
+                    let existing = grid[cy][cx];
+                    grid[cy][cx] = RadarCell::new(
+                        existing.chars[0],
+                        existing.chars[1],
+                        CellStyle::CursorInvalid,
+                    );
+                }
+            } else if cursor.swap_source.is_none()
+                && can_place
+                && state.validate_beacon_pos(cursor.pos).is_ok()
+            {
+                let next_digit = char::from_digit(map.beacons.len() as u32, 10).unwrap_or('?');
+                grid[cy][cx] = RadarCell::new('*', next_digit, CellStyle::CursorValid);
+            } else {
+                let existing = grid[cy][cx];
+                grid[cy][cx] = RadarCell::new(
+                    existing.chars[0],
+                    existing.chars[1],
+                    CellStyle::CursorInvalid,
+                );
+            }
         }
     }
 
@@ -1110,6 +1235,14 @@ fn draw_screen_with_size<W: Write>(
                     queue!(
                         out,
                         SetForegroundColor(Color::Cyan),
+                        SetAttribute(Attribute::Bold)
+                    )?;
+                }
+                CellStyle::BeaconSwapSelected => {
+                    queue!(
+                        out,
+                        SetBackgroundColor(Color::Yellow),
+                        SetForegroundColor(Color::Black),
                         SetAttribute(Attribute::Bold)
                     )?;
                 }
@@ -1346,17 +1479,42 @@ fn draw_screen_with_size<W: Write>(
             )?;
         }
     } else if cursor.active {
-        let next_idx = map.beacons.len();
-        let prompt = if input_w >= 54 {
+        let hovered_beacon = map.beacon_at(cursor.pos);
+        let prompt = if let Some(src) = cursor.swap_source {
+            if input_w >= 54 {
+                format!("SWAP *{} — 0-9/Click/Enter beacon, Bksp, Esc", src)
+            } else {
+                format!("SWAP *{} 0-9/Ent/Clk/Esc", src)
+            }
+        } else if let Some(idx) = hovered_beacon.filter(|_| can_swap) {
+            if input_w >= 54 {
+                format!(
+                    "BEACON *{} ({},{}) — 0-9 swap, Enter select, Esc",
+                    idx, cursor.pos.x, cursor.pos.y
+                )
+            } else {
+                format!("BEACON *{} 0-9/Ent/Esc", idx)
+            }
+        } else if can_place {
+            let next_idx = map.beacons.len();
+            if input_w >= 54 {
+                format!(
+                    "PLACE *{} ({},{}) — Arrows/hjkl/Click, Enter, Esc",
+                    next_idx, cursor.pos.x, cursor.pos.y
+                )
+            } else {
+                format!(
+                    "PLACE *{} ({},{}) Ent/Clk/Esc",
+                    next_idx, cursor.pos.x, cursor.pos.y
+                )
+            }
+        } else if input_w >= 54 {
             format!(
-                "PLACE *{} ({},{}) — Arrows/hjkl/Click, Enter, Esc",
-                next_idx, cursor.pos.x, cursor.pos.y
+                "SWAP BEACON ({},{}) — 0-9/Click/Move to beacon, Esc",
+                cursor.pos.x, cursor.pos.y
             )
         } else {
-            format!(
-                "PLACE *{} ({},{}) Ent/Clk/Esc",
-                next_idx, cursor.pos.x, cursor.pos.y
-            )
+            format!("SWAP ({},{}) 0-9/Clk/Esc", cursor.pos.x, cursor.pos.y)
         };
         queue!(
             out,
@@ -1369,6 +1527,10 @@ fn draw_screen_with_size<W: Write>(
 
         if input_row + 1 < term_h {
             queue!(out, MoveTo(0, input_row + 1))?;
+            let secs_left = tick_interval
+                .saturating_sub(last_tick.elapsed())
+                .as_secs_f32()
+                .ceil() as u64;
             if let Some(err) = &input.error_message {
                 queue!(
                     out,
@@ -1376,25 +1538,87 @@ fn draw_screen_with_size<W: Write>(
                     Print(truncate(err, input_w)),
                     ResetColor
                 )?;
-            } else if let Err(err) = state.validate_beacon_pos(cursor.pos) {
-                queue!(
-                    out,
-                    SetForegroundColor(Color::Yellow),
-                    Print(truncate(&err.to_string(), input_w)),
-                    ResetColor
-                )?;
-            } else {
-                let secs_left = tick_interval
-                    .saturating_sub(last_tick.elapsed())
-                    .as_secs_f32()
-                    .ceil() as u64;
+            } else if let Some(src) = cursor.swap_source {
+                if let Some(dst) = hovered_beacon {
+                    if dst == src {
+                        let msg = format!("Selected *{} (Enter/Click cancel, 0-9 swap)", src);
+                        queue!(
+                            out,
+                            SetForegroundColor(Color::Yellow),
+                            Print(truncate(&msg, input_w)),
+                            ResetColor
+                        )?;
+                    } else {
+                        let msg = format!(
+                            "Enter/Click to swap *{} <-> *{} | Next tick: {}s",
+                            src, dst, secs_left
+                        );
+                        queue!(
+                            out,
+                            SetForegroundColor(Color::Green),
+                            Print(truncate(&msg, input_w)),
+                            ResetColor
+                        )?;
+                    }
+                } else {
+                    let msg = format!(
+                        "Pick target beacon (0-9/Click/Enter) | Next: {}s",
+                        secs_left
+                    );
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Cyan),
+                        Print(truncate(&msg, input_w)),
+                        ResetColor
+                    )?;
+                }
+            } else if let Some(idx) = hovered_beacon.filter(|_| can_swap) {
                 let msg = format!(
-                    "Valid cell ({} credit(s) left) | Next tick: {}s",
-                    state.beacon_credits, secs_left
+                    "Beacon *{} (0-9 swap, Enter/Click select) | Next: {}s",
+                    idx, secs_left
                 );
                 queue!(
                     out,
                     SetForegroundColor(Color::Green),
+                    Print(truncate(&msg, input_w)),
+                    ResetColor
+                )?;
+            } else if can_place {
+                if let Err(err) = state.validate_beacon_pos(cursor.pos) {
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Yellow),
+                        Print(truncate(&err.to_string(), input_w)),
+                        ResetColor
+                    )?;
+                } else {
+                    let msg = if can_swap && input_w >= 54 {
+                        format!(
+                            "Valid cell ({} credit(s); 0-9/Click bcn to swap) | Next: {}s",
+                            state.beacon_credits, secs_left
+                        )
+                    } else {
+                        format!(
+                            "Valid cell ({} credit(s) left) | Next tick: {}s",
+                            state.beacon_credits, secs_left
+                        )
+                    };
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Green),
+                        Print(truncate(&msg, input_w)),
+                        ResetColor
+                    )?;
+                }
+            } else {
+                let max_digit = map.beacons.len().saturating_sub(1);
+                let msg = format!(
+                    "Press 0-{} or move/click a beacon to swap | Next: {}s",
+                    max_digit, secs_left
+                );
+                queue!(
+                    out,
+                    SetForegroundColor(Color::Cyan),
                     Print(truncate(&msg, input_w)),
                     ResetColor
                 )?;
@@ -1813,7 +2037,7 @@ mod tests {
 
     #[test]
     fn enter_clears_incomplete_and_empty_prompt_errors_without_ticking() {
-        let map = load_builtin_map("default").unwrap().unwrap();
+        let map = load_builtin_map("easy").unwrap().unwrap();
         let mut state = GameState::new_empty(map, Rng::from_seed(7));
         let mut input = CommandInput::new();
         let mut cursor = BeaconCursor::new(&state.map);
@@ -2036,7 +2260,7 @@ mod tests {
         let mut last_tick = Instant::now();
         let mut buf: Vec<u8> = Vec::new();
 
-        // Attempting to enter beacon mode with 0 credits sets an error.
+        // On a 2-beacon map with 0 credits, '*' opens swap-only cursor mode; placing on an empty cell reports Need 3 safe.
         handle_key(
             KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
             &mut state,
@@ -2048,12 +2272,37 @@ mod tests {
             &mut buf,
         )
         .unwrap();
-        assert!(!cursor.active);
+        assert!(cursor.active);
+        cursor.pos = Coord::new(5, 5);
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
         assert!(input
             .error_message
             .as_deref()
             .unwrap_or("")
             .contains("Need 3 safe"));
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
 
         // Earn 1 credit by exiting 3 planes via step_with_notifications.
         for _ in 0..3 {
@@ -2126,7 +2375,7 @@ mod tests {
         .unwrap();
         assert!(!cursor.active);
 
-        // Re-enter with '*', move onto existing beacon 0 (12, 7) -> Enter fails cleanly.
+        // Re-enter with '*', move onto existing beacon 0 (12, 7) -> Enter selects it for swapping; Enter again cancels selection.
         handle_key(
             KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
             &mut state,
@@ -2151,11 +2400,20 @@ mod tests {
         )
         .unwrap();
         assert!(cursor.active);
-        assert!(input
-            .error_message
-            .as_deref()
-            .unwrap_or("")
-            .contains("already has beacon"));
+        assert_eq!(cursor.swap_source, Some(0));
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+        assert_eq!(cursor.swap_source, None);
 
         // Non-left mouse event and out-of-bounds click are ignored.
         handle_mouse(
@@ -2685,10 +2943,19 @@ mod tests {
                 )
                 .unwrap();
             }
-            CellStyle::PlaneSelected => {
+            CellStyle::PlaneSelected | CellStyle::BeaconSwapSelected => {
                 queue!(
                     buf,
                     SetBackgroundColor(Color::Yellow),
+                    SetForegroundColor(Color::Black),
+                    SetAttribute(Attribute::Bold)
+                )
+                .unwrap();
+            }
+            CellStyle::CursorValid => {
+                queue!(
+                    buf,
+                    SetBackgroundColor(Color::Cyan),
                     SetForegroundColor(Color::Black),
                     SetAttribute(Attribute::Bold)
                 )
@@ -3711,5 +3978,576 @@ mod tests {
         input.push_char('a');
         let out_existing = render(&state, &input, opts_on);
         assert!(out_existing.contains(&styled_radar_token(CellStyle::ExistingLine, "o ")));
+    }
+
+    #[test]
+    fn beacon_swap_cursor_keyboard_mouse_digits_and_rendering() {
+        // `default` has 2 beacons: *0=(12, 7), *1=(12, 17).
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let b0 = map.beacons[0].pos;
+        let b1 = map.beacons[1].pos;
+        let mut state = GameState::new_empty(map, Rng::from_seed(9));
+        let mut input = CommandInput::new();
+        let mut cursor = BeaconCursor::new(&state.map);
+        let mut confirm_quit = false;
+        let mut last_status = String::from("init");
+        let mut last_tick = Instant::now();
+        let tick_interval = Duration::from_secs(5);
+        let mut buf: Vec<u8> = Vec::new();
+
+        let render = move |st: &GameState,
+                           inp: &CommandInput,
+                           cur: BeaconCursor,
+                           opts: UiOptions|
+              -> String {
+            let mut out = Vec::new();
+            draw_screen_with_size(
+                &mut out,
+                90,
+                30,
+                st,
+                inp,
+                cur,
+                false,
+                "Ready",
+                tick_interval,
+                last_tick,
+                opts,
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        // 1. Two-step keyboard swap (Enter on *0 -> move to *1 -> Enter) with 0 credits.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+
+        // Swap-only prompt on an empty cell.
+        cursor.pos = Coord::new(5, 5);
+        let swap_only_out = render(&state, &input, cursor, UiOptions::default());
+        assert!(swap_only_out.contains("SWAP BEACON"));
+        assert!(swap_only_out.contains("Press 0-1 or move/click a beacon to swap"));
+
+        // Hovering *0 renders BEACON *0 prompt and CursorValid cyan highlight.
+        cursor.pos = b0;
+        let hover_out = render(&state, &input, cursor, UiOptions::default());
+        assert!(hover_out.contains("BEACON *0"));
+        assert!(hover_out.contains("Beacon *0 (0-9 swap, Enter/Click select)"));
+        assert!(hover_out.contains(&styled_radar_token(CellStyle::CursorValid, "*0")));
+
+        // Enter selects *0 and highlights it with BeaconSwapSelected (yellow).
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(cursor.swap_source, Some(0));
+        let selected_same_out = render(&state, &input, cursor, UiOptions::default());
+        assert!(selected_same_out.contains("SWAP *0"));
+        assert!(selected_same_out.contains("Selected *0 (Enter/Click cancel, 0-9 swap)"));
+        assert!(
+            selected_same_out.contains(&styled_radar_token(CellStyle::BeaconSwapSelected, "*0"))
+        );
+
+        // Moving to an empty cell shows Pick target beacon, and Enter sets an error without placing.
+        cursor.pos = Coord::new(5, 5);
+        let pick_out = render(&state, &input, cursor, UiOptions::default());
+        assert!(pick_out.contains("Pick target beacon"));
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Select another beacon"));
+
+        // Moving onto *1 clears error and shows swap confirmation; Enter completes swap and exits cursor mode.
+        cursor.pos = b1;
+        input.error_message = None;
+        let target_out = render(&state, &input, cursor, UiOptions::default());
+        assert!(target_out.contains("Enter/Click to swap *0 <-> *1"));
+        assert!(target_out.contains(&styled_radar_token(CellStyle::BeaconSwapSelected, "*0")));
+        assert!(target_out.contains(&styled_radar_token(CellStyle::CursorValid, "*1")));
+
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
+        assert_eq!(cursor.swap_source, None);
+        assert_eq!(state.map.beacons[0].pos, b1);
+        assert_eq!(state.map.beacons[1].pos, b0);
+        assert_eq!(last_status, "Swapped beacons *0 <-> *1");
+
+        // 2. Two-step mouse click swap (click *0, click empty -> error, click *0 -> cancel, click *0 -> click *1 -> swap back).
+        handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+        let click = |pos: Coord| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: (pos.x as u16) * 2,
+            row: pos.y as u16,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(
+            click(b1), // currently *0
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(cursor.swap_source, Some(0));
+
+        handle_mouse(
+            click(Coord::new(5, 5)),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Select another beacon"));
+
+        handle_mouse(
+            click(b1), // click *0 again -> deselects
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(cursor.swap_source, None);
+        assert!(input.error_message.is_none());
+
+        handle_mouse(
+            click(b1), // select *0
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut buf,
+        )
+        .unwrap();
+        handle_mouse(
+            click(b0), // click *1 -> swaps back
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut last_status,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
+        assert_eq!(state.map.beacons[0].pos, b0);
+        assert_eq!(state.map.beacons[1].pos, b1);
+
+        // 3. Direct digit swap over hovered beacon (including invalid and same-beacon errors).
+        handle_key(
+            KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        cursor.pos = b0; // hovering *0
+        handle_key(
+            KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("already #0"));
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("No beacon #9"));
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
+        assert_eq!(state.map.beacons[0].pos, b1);
+        assert_eq!(state.map.beacons[1].pos, b0);
+
+        // 4. Digit-digit selection from empty cell + Backspace deselect + wide placement hint with credits.
+        state.beacon_credits = 1;
+        handle_key(
+            KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        cursor.pos = Coord::new(5, 5);
+        let wide_place_out = render(&state, &input, cursor, UiOptions::default());
+        assert!(wide_place_out.contains("0-9/Click bcn to swap"));
+
+        // Invalid digit on empty cell sets error.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(cursor.swap_source, None);
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("No beacon #7"));
+
+        // Valid digit '0' jumps to *0 and selects it; Backspace clears selection without leaving cursor mode.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(cursor.swap_source, Some(0));
+        assert_eq!(cursor.pos, b1);
+
+        handle_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+        assert_eq!(cursor.swap_source, None);
+
+        // Select *0 again from empty cell, then press '1' to swap back.
+        cursor.pos = Coord::new(5, 5);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(cursor.swap_source, Some(0));
+        handle_key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
+        assert_eq!(state.map.beacons[0].pos, b0);
+        assert_eq!(state.map.beacons[1].pos, b1);
+
+        // 5. Post-swap -H highlight preview follows the remapped delayed beacon.
+        let mut plane = make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(b0.x - 2, b0.y),
+            7,
+            40,
+            Destination::Exit(0),
+            Destination::Exit(2),
+            false,
+        );
+        plane.delayed = Some(crate::types::DelayedCommand {
+            beacon: 0,
+            action: HeadingCommand::TurnTo(Direction::NORTH),
+        });
+        state.airborne.push(plane);
+        state.swap_beacons(0, 1).unwrap();
+        input.clear();
+        input.push_char('a');
+        let opts_on = UiOptions {
+            highlight_commands: true,
+        };
+        let prev = command_preview(&state, &input, cursor, false, opts_on);
+        assert!(prev.existing_targets.contains(&NavTarget::Beacon(1)));
+        let hl_out = render(&state, &input, cursor, opts_on);
+        assert!(hl_out.contains(&styled_radar_token(CellStyle::ExistingTarget, "*1")));
+    }
+
+    #[test]
+    fn one_beacon_map_and_narrow_swap_prompts_behave_cleanly() {
+        // 1. 1-beacon map (`easy`): 0 credits blocks '*', 1 credit allows placement but rejects digit swaps and beacon overwrite.
+        let easy_map = load_builtin_map("easy").unwrap().unwrap();
+        let b0 = easy_map.beacons[0].pos;
+        let mut easy = GameState::new_empty(easy_map, Rng::from_seed(5));
+        let mut input = CommandInput::new();
+        let mut cursor = BeaconCursor::new(&easy.map);
+        let mut confirm_quit = false;
+        let mut last_status = String::from("init");
+        let mut last_tick = Instant::now();
+        let mut buf: Vec<u8> = Vec::new();
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+            &mut easy,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(!cursor.active);
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Need 3 safe"));
+
+        easy.beacon_credits = 1;
+        handle_key(
+            KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+            &mut easy,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(cursor.active);
+
+        cursor.pos = b0;
+        let mut draw_buf = Vec::new();
+        draw_screen_with_size(
+            &mut draw_buf,
+            80,
+            24,
+            &easy,
+            &input,
+            cursor,
+            false,
+            "Ready",
+            Duration::from_secs(5),
+            last_tick,
+            UiOptions::default(),
+        )
+        .unwrap();
+        let draw_out = String::from_utf8(draw_buf).unwrap();
+        assert!(draw_out.contains("Cell already has beacon #0"));
+
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut easy,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("already has beacon"));
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+            &mut easy,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(input
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("at least 2 beacons"));
+
+        // 2. Narrow map (`width = 12` -> `input_w = 24 < 54`) renders compact swap prompts cleanly.
+        let narrow_src = "\
+            update = 5; newplane = 5; width = 12; height = 10;\n\
+            exit: (0 4 d) (11 4 a);\n\
+            beacon: (4 4) (8 4);\n";
+        let narrow_map = parse_map("narrow_swap", narrow_src).unwrap();
+        let narrow_state = GameState::new_empty(narrow_map, Rng::from_seed(6));
+        let mut narrow_cursor = BeaconCursor::new(&narrow_state.map);
+        narrow_cursor.active = true;
+        let narrow_input = CommandInput::new();
+
+        // Compact swap-only prompt on empty cell.
+        narrow_cursor.pos = Coord::new(2, 2);
+        let mut out1 = Vec::new();
+        draw_screen_with_size(
+            &mut out1,
+            80,
+            24,
+            &narrow_state,
+            &narrow_input,
+            narrow_cursor,
+            false,
+            "Ready",
+            Duration::from_secs(5),
+            last_tick,
+            UiOptions::default(),
+        )
+        .unwrap();
+        assert!(String::from_utf8(out1)
+            .unwrap()
+            .contains("SWAP (2,2) 0-9/Clk/Esc"));
+
+        // Compact hovered beacon prompt.
+        narrow_cursor.pos = Coord::new(4, 4);
+        let mut out2 = Vec::new();
+        draw_screen_with_size(
+            &mut out2,
+            80,
+            24,
+            &narrow_state,
+            &narrow_input,
+            narrow_cursor,
+            false,
+            "Ready",
+            Duration::from_secs(5),
+            last_tick,
+            UiOptions::default(),
+        )
+        .unwrap();
+        assert!(String::from_utf8(out2)
+            .unwrap()
+            .contains("BEACON *0 0-9/Ent/Esc"));
+
+        // Compact selected swap source prompt.
+        narrow_cursor.swap_source = Some(0);
+        let mut out3 = Vec::new();
+        draw_screen_with_size(
+            &mut out3,
+            80,
+            24,
+            &narrow_state,
+            &narrow_input,
+            narrow_cursor,
+            false,
+            "Ready",
+            Duration::from_secs(5),
+            last_tick,
+            UiOptions::default(),
+        )
+        .unwrap();
+        assert!(String::from_utf8(out3)
+            .unwrap()
+            .contains("SWAP *0 0-9/Ent/Clk/Esc"));
     }
 }
