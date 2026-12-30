@@ -102,6 +102,7 @@ enum CellStyle {
     Exit,
     Beacon,
     Airport,
+    PlaneSelected,
     PlaneMarked,
     PlaneLowFuel,
     PlaneUnmarked,
@@ -124,8 +125,25 @@ impl RadarCell {
     }
 }
 
+fn highlighted_plane(
+    state: &GameState,
+    input: &CommandInput,
+    cursor: BeaconCursor,
+    confirm_quit: bool,
+) -> Option<char> {
+    if state.classic_mode || state.is_over() || confirm_quit || cursor.active {
+        None
+    } else {
+        input.selected_plane()
+    }
+}
+
+fn plane_matches_selected(plane: &Plane, selected_plane: Option<char>) -> bool {
+    selected_plane.is_some_and(|ch| plane.letter().to_ascii_lowercase() == ch)
+}
+
 /// Build the 2-column-per-cell radar buffer for the current game state.
-fn build_radar_cells(state: &GameState) -> Vec<Vec<RadarCell>> {
+fn build_radar_cells(state: &GameState, selected_plane: Option<char>) -> Vec<Vec<RadarCell>> {
     let map = &state.map;
     let w = map.width as usize;
     let h = map.height as usize;
@@ -209,17 +227,18 @@ fn build_radar_cells(state: &GameState) -> Vec<Vec<RadarCell>> {
         grid[y][x] = RadarCell::new(airport.dir.airport_char(), digit, CellStyle::Airport);
     }
 
-    // 6. Airborne planes (draw unmarked first so marked planes take visual precedence).
+    // 6. Airborne planes (draw unmarked first, then marked, with the actively
+    //    targeted command plane taking highest visual precedence).
     let mut planes: Vec<&Plane> = state.airborne.iter().collect();
     planes.sort_by_key(|p| {
-        (
-            if p.status == PlaneStatus::Marked {
-                1
-            } else {
-                0
-            },
-            p.altitude,
-        )
+        let priority = if plane_matches_selected(p, selected_plane) {
+            2
+        } else if p.status == PlaneStatus::Marked {
+            1
+        } else {
+            0
+        };
+        (priority, p.altitude)
     });
 
     for plane in planes {
@@ -227,7 +246,9 @@ fn build_radar_cells(state: &GameState) -> Vec<Vec<RadarCell>> {
             let x = plane.pos.x as usize;
             let y = plane.pos.y as usize;
             let alt_char = char::from_digit(plane.altitude.clamp(0, 9) as u32, 10).unwrap_or('0');
-            let style = if plane.is_low_fuel() {
+            let style = if plane_matches_selected(plane, selected_plane) {
+                CellStyle::PlaneSelected
+            } else if plane.is_low_fuel() {
                 CellStyle::PlaneLowFuel
             } else if plane.status == PlaneStatus::Marked {
                 CellStyle::PlaneMarked
@@ -243,7 +264,7 @@ fn build_radar_cells(state: &GameState) -> Vec<Vec<RadarCell>> {
 
 /// Plain-text radar snapshot (handy for headless verification and tests).
 pub fn render_radar_plain(state: &GameState) -> Vec<String> {
-    build_radar_cells(state)
+    build_radar_cells(state, None)
         .into_iter()
         .map(|row| {
             let mut s = String::with_capacity(row.len() * 2);
@@ -697,7 +718,8 @@ fn draw_screen_with_size<W: Write>(
     }
 
     // 1. Radar pane (top-left)
-    let mut grid = build_radar_cells(state);
+    let selected_plane = highlighted_plane(state, input, cursor, confirm_quit);
+    let mut grid = build_radar_cells(state, selected_plane);
     if cursor.active && map.is_in_bounds(cursor.pos) {
         let cx = cursor.pos.x as usize;
         let cy = cursor.pos.y as usize;
@@ -745,6 +767,14 @@ fn draw_screen_with_size<W: Write>(
                     queue!(
                         out,
                         SetForegroundColor(Color::Green),
+                        SetAttribute(Attribute::Bold)
+                    )?;
+                }
+                CellStyle::PlaneSelected => {
+                    queue!(
+                        out,
+                        SetBackgroundColor(Color::Yellow),
+                        SetForegroundColor(Color::Black),
                         SetAttribute(Attribute::Bold)
                     )?;
                 }
@@ -858,7 +888,13 @@ fn draw_screen_with_size<W: Write>(
         }
         let line = p.info_line();
         queue!(out, MoveTo(info_col, row_cursor))?;
-        if p.is_low_fuel() {
+        if plane_matches_selected(p, selected_plane) {
+            queue!(
+                out,
+                SetForegroundColor(Color::Yellow),
+                SetAttribute(Attribute::Bold)
+            )?;
+        } else if p.is_low_fuel() {
             queue!(
                 out,
                 SetForegroundColor(Color::Red),
@@ -890,13 +926,17 @@ fn draw_screen_with_size<W: Write>(
                 origin_tag
             };
             let line = format!("{}0 {}: {}", p.letter(), p.destination, take_off_note);
-            queue!(
-                out,
-                MoveTo(info_col, row_cursor),
-                SetForegroundColor(Color::Green),
-                Print(truncate(&line, info_w)),
-                ResetColor
-            )?;
+            queue!(out, MoveTo(info_col, row_cursor))?;
+            if plane_matches_selected(p, selected_plane) {
+                queue!(
+                    out,
+                    SetForegroundColor(Color::Yellow),
+                    SetAttribute(Attribute::Bold)
+                )?;
+            } else {
+                queue!(out, SetForegroundColor(Color::Green))?;
+            }
+            queue!(out, Print(truncate(&line, info_w)), ResetColor)?;
             row_cursor += 1;
         }
     }
@@ -2236,5 +2276,269 @@ mod tests {
         let help_out = String::from_utf8(help_buf).unwrap();
         assert!(help_out.contains("a-z (plane)"));
         assert!(!help_out.contains("*/Tab"));
+    }
+
+    fn styled_radar_token(style: CellStyle, token: &str) -> String {
+        let mut buf = Vec::new();
+        match style {
+            CellStyle::PlaneSelected => {
+                queue!(
+                    buf,
+                    SetBackgroundColor(Color::Yellow),
+                    SetForegroundColor(Color::Black),
+                    SetAttribute(Attribute::Bold)
+                )
+                .unwrap();
+            }
+            CellStyle::PlaneLowFuel => {
+                queue!(
+                    buf,
+                    SetBackgroundColor(Color::Red),
+                    SetForegroundColor(Color::White),
+                    SetAttribute(Attribute::Bold)
+                )
+                .unwrap();
+            }
+            CellStyle::PlaneMarked => {
+                queue!(
+                    buf,
+                    SetAttribute(Attribute::Reverse),
+                    SetAttribute(Attribute::Bold),
+                    SetForegroundColor(Color::White)
+                )
+                .unwrap();
+            }
+            _ => unreachable!("unused helper style"),
+        }
+        queue!(buf, Print(token), ResetColor).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    fn styled_info_line(color: Color, bold: bool, text: &str) -> String {
+        let mut buf = Vec::new();
+        queue!(buf, SetForegroundColor(color)).unwrap();
+        if bold {
+            queue!(buf, SetAttribute(Attribute::Bold)).unwrap();
+        }
+        queue!(buf, Print(text), ResetColor).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn radar_cells_highlight_selected_plane_and_elevate_z_order() {
+        let map_src = "\
+            update = 5; newplane = 5; width = 12; height = 10;\n\
+            exit: (0 4 d) (11 4 a) (5 0 x) (5 9 w);\n\
+            beacon: (6 4);\n\
+            airport: (3 6 w);\n";
+        let map = parse_map("select_radar", map_src).unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+        // Overlapping cell (4, 4): unmarked jet 'a' (alt 5) under marked prop 'B' (alt 7).
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Unmarked,
+            Coord::new(4, 4),
+            5,
+            30,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        ));
+        state.airborne.push(make_plane(
+            1,
+            PlaneKind::Prop,
+            PlaneStatus::Marked,
+            Coord::new(4, 4),
+            7,
+            30,
+            Destination::Exit(0),
+            Destination::Airport(0),
+            false,
+        ));
+        // Low-fuel jet 'c' at (8, 5).
+        state.airborne.push(make_plane(
+            2,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(8, 5),
+            6,
+            5,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        ));
+
+        // No selection: marked 'B' draws above unmarked 'a', and 'c' has low-fuel style.
+        let grid_none = build_radar_cells(&state, None);
+        assert_eq!(grid_none[4][4].chars, ['B', '7']);
+        assert_eq!(grid_none[4][4].style, CellStyle::PlaneMarked);
+        assert_eq!(grid_none[5][8].chars, ['c', '6']);
+        assert_eq!(grid_none[5][8].style, CellStyle::PlaneLowFuel);
+
+        // Selecting 'a' elevates 'a' above 'B' with PlaneSelected style.
+        let grid_a = build_radar_cells(&state, Some('a'));
+        assert_eq!(grid_a[4][4].chars, ['a', '5']);
+        assert_eq!(grid_a[4][4].style, CellStyle::PlaneSelected);
+        assert_eq!(grid_a[5][8].style, CellStyle::PlaneLowFuel);
+
+        // Selecting 'b' matches uppercase prop 'B' case-insensitively.
+        let grid_b = build_radar_cells(&state, Some('b'));
+        assert_eq!(grid_b[4][4].chars, ['B', '7']);
+        assert_eq!(grid_b[4][4].style, CellStyle::PlaneSelected);
+
+        // Selecting low-fuel plane 'c' overrides PlaneLowFuel on the radar.
+        let grid_c = build_radar_cells(&state, Some('c'));
+        assert_eq!(grid_c[5][8].chars, ['c', '6']);
+        assert_eq!(grid_c[5][8].style, CellStyle::PlaneSelected);
+    }
+
+    #[test]
+    fn draw_screen_highlights_targeted_plane_across_states_and_respects_classic_mode() {
+        let map_src = "\
+            update = 5; newplane = 5; width = 12; height = 10;\n\
+            exit: (0 4 d) (11 4 a) (5 0 x) (5 9 w);\n\
+            beacon: (6 4);\n\
+            airport: (3 6 w);\n";
+        let map = parse_map("select_ui", map_src).unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+        let plane_a = make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Unmarked,
+            Coord::new(4, 4),
+            5,
+            30,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        );
+        let plane_b = make_plane(
+            1,
+            PlaneKind::Prop,
+            PlaneStatus::Marked,
+            Coord::new(4, 4),
+            7,
+            30,
+            Destination::Exit(0),
+            Destination::Airport(0),
+            false,
+        );
+        let plane_c = make_plane(
+            2,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(8, 5),
+            6,
+            5, // low fuel
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        );
+        let plane_d = make_plane(
+            3,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(3, 6),
+            0,
+            30,
+            Destination::Airport(0),
+            Destination::Exit(1),
+            true,
+        );
+
+        let line_a = plane_a.info_line();
+        let line_c = plane_c.info_line();
+        assert!(line_c.contains('*'));
+        let line_d = "d0 E1: @ A0";
+
+        state.airborne.push(plane_a);
+        state.airborne.push(plane_b);
+        state.airborne.push(plane_c);
+        state.ground.push(plane_d);
+
+        let cursor = BeaconCursor::new(&state.map);
+        let tick_interval = Duration::from_secs(5);
+        let last_tick = Instant::now();
+
+        let render = |st: &GameState, inp: &CommandInput, confirm_quit: bool| -> String {
+            let mut buf = Vec::new();
+            draw_screen_with_size(
+                &mut buf,
+                80,
+                24,
+                st,
+                inp,
+                cursor,
+                confirm_quit,
+                "Ready",
+                tick_interval,
+                last_tick,
+            )
+            .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+
+        // 1. Typing 'a' highlights unmarked jet 'a' on radar (above 'B') and bold yellow in info pane.
+        let mut input = CommandInput::new();
+        input.push_char('a');
+        let out_a = render(&state, &input, false);
+        assert!(out_a.contains(&styled_radar_token(CellStyle::PlaneSelected, "a5")));
+        assert!(out_a.contains(&styled_info_line(Color::Yellow, true, &line_a)));
+
+        // 2. Typing 'c' (low fuel) highlights 'c6' on radar and bold yellow in info pane while keeping '*'.
+        input.clear();
+        input.push_char('c');
+        let out_c = render(&state, &input, false);
+        assert!(out_c.contains(&styled_radar_token(CellStyle::PlaneSelected, "c6")));
+        assert!(out_c.contains(&styled_info_line(Color::Yellow, true, &line_c)));
+
+        // 3. Command error preserves the highlight so Backspace edits remain visually anchored.
+        input.set_error("Incomplete command");
+        let out_err = render(&state, &input, false);
+        assert!(out_err.contains(&styled_radar_token(CellStyle::PlaneSelected, "c6")));
+        assert!(out_err.contains(&styled_info_line(Color::Yellow, true, &line_c)));
+
+        // 4. Ctrl-C quit confirmation suppresses the highlight.
+        input.error_message = None;
+        let out_quit = render(&state, &input, true);
+        assert!(!out_quit.contains(&styled_radar_token(CellStyle::PlaneSelected, "c6")));
+        assert!(out_quit.contains(&styled_radar_token(CellStyle::PlaneLowFuel, "c6")));
+        assert!(out_quit.contains(&styled_info_line(Color::Red, true, &line_c)));
+
+        // 5. Typing ground plane 'd' highlights its ground info-pane row in bold yellow.
+        input.clear();
+        input.push_char('d');
+        let out_d = render(&state, &input, false);
+        assert!(out_d.contains(&styled_info_line(Color::Yellow, true, line_d)));
+        assert!(!out_d.contains(&styled_info_line(Color::Green, false, line_d)));
+
+        // 6. Unknown plane letter highlights nothing and leaves normal prompt intact.
+        input.clear();
+        input.push_char('z');
+        let out_z = render(&state, &input, false);
+        assert!(out_z.contains("> z: _"));
+        assert!(!out_z.contains(&styled_radar_token(CellStyle::PlaneSelected, "a5")));
+        assert!(!out_z.contains(&styled_radar_token(CellStyle::PlaneSelected, "B7")));
+        assert!(!out_z.contains(&styled_radar_token(CellStyle::PlaneSelected, "c6")));
+
+        // 7. Classic mode disables the typing highlight completely.
+        state.classic_mode = true;
+        input.clear();
+        input.push_char('c');
+        let out_classic = render(&state, &input, false);
+        assert!(!out_classic.contains(&styled_radar_token(CellStyle::PlaneSelected, "c6")));
+        assert!(out_classic.contains(&styled_radar_token(CellStyle::PlaneLowFuel, "c6")));
+        assert!(out_classic.contains(&styled_info_line(Color::Red, true, &line_c)));
+
+        // 8. Game over suppresses the highlight even in default mode.
+        state.classic_mode = false;
+        state.game_over = Some(GameOverReason::OutOfFuel { plane: 'c' });
+        let out_over = render(&state, &input, false);
+        assert!(!out_over.contains(&styled_radar_token(CellStyle::PlaneSelected, "c6")));
+        assert!(out_over.contains(&styled_radar_token(CellStyle::PlaneLowFuel, "c6")));
+        assert!(out_over.contains(&styled_info_line(Color::Red, true, &line_c)));
     }
 }
