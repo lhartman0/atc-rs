@@ -118,6 +118,7 @@ enum CellStyle {
     PlaneSelected,
     PlaneMarked,
     PlaneLowFuel,
+    PlaneLowFuelUnmarked,
     PlaneUnmarked,
     CursorValid,
     CursorInvalid,
@@ -570,7 +571,11 @@ fn build_radar_cells(
             let style = if plane_matches_selected(plane, selected_plane) {
                 CellStyle::PlaneSelected
             } else if plane.is_low_fuel() {
-                CellStyle::PlaneLowFuel
+                if plane.status == PlaneStatus::Marked {
+                    CellStyle::PlaneLowFuel
+                } else {
+                    CellStyle::PlaneLowFuelUnmarked
+                }
             } else if plane.status == PlaneStatus::Marked {
                 CellStyle::PlaneMarked
             } else {
@@ -1153,6 +1158,9 @@ fn draw_screen_with_size<W: Write>(
                         SetAttribute(Attribute::Bold)
                     )?;
                 }
+                CellStyle::PlaneLowFuelUnmarked => {
+                    queue!(out, SetForegroundColor(Color::DarkRed))?;
+                }
                 CellStyle::PlaneUnmarked => {
                     queue!(out, SetForegroundColor(Color::Grey))?;
                 }
@@ -1254,11 +1262,15 @@ fn draw_screen_with_size<W: Write>(
                 SetAttribute(Attribute::Bold)
             )?;
         } else if p.is_low_fuel() {
-            queue!(
-                out,
-                SetForegroundColor(Color::Red),
-                SetAttribute(Attribute::Bold)
-            )?;
+            if p.status == PlaneStatus::Marked {
+                queue!(
+                    out,
+                    SetForegroundColor(Color::Red),
+                    SetAttribute(Attribute::Bold)
+                )?;
+            } else {
+                queue!(out, SetForegroundColor(Color::DarkRed))?;
+            }
         } else if p.status != PlaneStatus::Marked {
             queue!(out, SetForegroundColor(Color::DarkGrey))?;
         }
@@ -2691,6 +2703,9 @@ mod tests {
                 )
                 .unwrap();
             }
+            CellStyle::PlaneLowFuelUnmarked => {
+                queue!(buf, SetForegroundColor(Color::DarkRed)).unwrap();
+            }
             CellStyle::PlaneMarked => {
                 queue!(
                     buf,
@@ -2935,6 +2950,125 @@ mod tests {
         assert!(!out_over.contains(&styled_radar_token(CellStyle::PlaneSelected, "c6")));
         assert!(out_over.contains(&styled_radar_token(CellStyle::PlaneLowFuel, "c6")));
         assert!(out_over.contains(&styled_info_line(Color::Red, true, &line_c)));
+    }
+
+    #[test]
+    fn low_fuel_ignored_and_unmarked_planes_use_muted_dark_red_style() {
+        let map_src = "\
+            update = 5; newplane = 5; width = 12; height = 10;\n\
+            exit: (0 4 d) (11 4 a) (5 0 x) (5 9 w);\n\
+            beacon: (6 4);\n\
+            airport: (3 6 w);\n";
+        let map = parse_map("low_fuel_muted", map_src).unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+        // Low-fuel Marked plane 'a' at (3, 4).
+        let plane_marked = make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(3, 4),
+            7,
+            5,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        );
+        // Low-fuel Ignored plane 'b' at (7, 4).
+        let plane_ignored = make_plane(
+            1,
+            PlaneKind::Jet,
+            PlaneStatus::Ignored,
+            Coord::new(7, 4),
+            6,
+            5,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        );
+        // Low-fuel Unmarked plane 'C' at (9, 5).
+        let plane_unmarked = make_plane(
+            2,
+            PlaneKind::Prop,
+            PlaneStatus::Unmarked,
+            Coord::new(9, 5),
+            5,
+            5,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        );
+
+        let line_marked = plane_marked.info_line();
+        let line_ignored = plane_ignored.info_line();
+        let line_unmarked = plane_unmarked.info_line();
+        assert!(line_marked.contains('*'));
+        assert!(line_ignored.contains('*'));
+        assert!(line_unmarked.contains('*'));
+
+        state.airborne.push(plane_marked);
+        state.airborne.push(plane_ignored);
+        state.airborne.push(plane_unmarked);
+
+        // 1. Radar CellStyle classification.
+        let empty_preview = CommandPreview::default();
+        let grid = build_radar_cells(&state, None, &empty_preview);
+        assert_eq!(grid[4][3].style, CellStyle::PlaneLowFuel);
+        assert_eq!(grid[4][7].style, CellStyle::PlaneLowFuelUnmarked);
+        assert_eq!(grid[5][9].style, CellStyle::PlaneLowFuelUnmarked);
+
+        // 2. Selecting an ignored low-fuel plane still elevates it to PlaneSelected.
+        let grid_sel = build_radar_cells(&state, Some('b'), &empty_preview);
+        assert_eq!(grid_sel[4][7].style, CellStyle::PlaneSelected);
+        assert_eq!(grid_sel[5][9].style, CellStyle::PlaneLowFuelUnmarked);
+
+        // 3. ANSI rendering on radar and info pane (default and classic mode).
+        let cursor = BeaconCursor::new(&state.map);
+        let tick_interval = Duration::from_secs(5);
+        let last_tick = Instant::now();
+        let render = |st: &GameState, inp: &CommandInput| -> String {
+            let mut buf = Vec::new();
+            draw_screen_with_size(
+                &mut buf,
+                80,
+                24,
+                st,
+                inp,
+                cursor,
+                false,
+                "Ready",
+                tick_interval,
+                last_tick,
+                UiOptions::default(),
+            )
+            .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+
+        let mut input = CommandInput::new();
+        let out = render(&state, &input);
+        assert!(out.contains(&styled_radar_token(CellStyle::PlaneLowFuel, "a7")));
+        assert!(out.contains(&styled_radar_token(CellStyle::PlaneLowFuelUnmarked, "b6")));
+        assert!(out.contains(&styled_radar_token(CellStyle::PlaneLowFuelUnmarked, "C5")));
+        assert!(!out.contains(&styled_radar_token(CellStyle::PlaneLowFuel, "b6")));
+        assert!(!out.contains(&styled_radar_token(CellStyle::PlaneLowFuel, "C5")));
+        assert!(out.contains(&styled_info_line(Color::Red, true, &line_marked)));
+        assert!(out.contains(&styled_info_line(Color::DarkRed, false, &line_ignored)));
+        assert!(out.contains(&styled_info_line(Color::DarkRed, false, &line_unmarked)));
+        assert!(!out.contains(&styled_info_line(Color::Red, true, &line_ignored)));
+        assert!(!out.contains(&styled_info_line(Color::Red, true, &line_unmarked)));
+
+        // 4. Typing 'b' highlights the ignored low-fuel plane in yellow on radar and info pane.
+        input.push_char('b');
+        let out_sel = render(&state, &input);
+        assert!(out_sel.contains(&styled_radar_token(CellStyle::PlaneSelected, "b6")));
+        assert!(out_sel.contains(&styled_info_line(Color::Yellow, true, &line_ignored)));
+
+        // 5. Classic mode preserves muted low-fuel styling for ignored/unmarked planes.
+        state.classic_mode = true;
+        let out_classic = render(&state, &input);
+        assert!(out_classic.contains(&styled_radar_token(CellStyle::PlaneLowFuelUnmarked, "b6")));
+        assert!(out_classic.contains(&styled_info_line(Color::DarkRed, false, &line_ignored)));
     }
 
     #[test]
