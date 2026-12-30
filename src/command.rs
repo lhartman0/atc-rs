@@ -143,9 +143,9 @@ impl CommandInput {
         match self.current().state {
             ParserState::Plane => {
                 if self.classic_mode {
-                    "a-z (plane) | <Enter> tick | Ctrl-C quit"
+                    "a-z (plane) | ./<Enter> tick | Ctrl-C quit"
                 } else {
-                    "a-z (plane) | */Tab place beacon | <Enter> tick | Ctrl-C quit"
+                    "a-z (plane) | */Tab place beacon | ./<Enter> tick | Ctrl-C quit"
                 }
             }
             ParserState::Action => "a(ltitude) c(ircle) t(urn) m(ark) i(gnore) u(nmark)",
@@ -188,7 +188,7 @@ impl CommandInput {
                 DelayKind::Beacon => "0-9 (beacon number)",
                 DelayKind::Airport => "0-9 (airport number)",
             },
-            ParserState::Done => "<Enter> to execute | <Backspace> to edit",
+            ParserState::Done => "<Enter> to execute | . tick | <Backspace> to edit",
         }
     }
 
@@ -799,5 +799,27 @@ mod tests {
         );
         assert!(ci.push_char('d'));
         assert_eq!(ci.available_help(), "a/@ (at beacon) <Enter>");
+    }
+
+    #[test]
+    fn period_is_not_command_syntax_and_help_mentions_tick() {
+        let mut ci = CommandInput::new();
+        assert!(ci.available_help().contains("./<Enter> tick"));
+        assert!(!ci.push_char('.'));
+        assert!(ci.is_empty());
+
+        let classic = CommandInput::new().with_classic_mode(true);
+        assert!(classic.available_help().contains("./<Enter> tick"));
+
+        assert!(ci.push_char('a'));
+        assert!(!ci.push_char('.'));
+        assert_eq!(ci.display_text(), "a: ");
+
+        assert!(ci.push_char('m'));
+        assert!(ci.available_help().contains(". tick"));
+        assert!(!ci.push_char('.'));
+        assert_eq!(ci.display_text(), "a: mark");
+
+        assert!(CommandInput::parse_str("a.m").is_err());
     }
 }
