@@ -164,8 +164,6 @@ struct PreviewCircle {
     circle_dir: CircleDir,
     /// Optional movement steps until touchdown (altitude 0), inclusive.
     touchdown_steps: Option<usize>,
-    /// Whether to mark `origin` itself as an orbit cell (`o `) when offset past an airport.
-    draw_origin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -282,21 +280,17 @@ fn command_preview(
         }
         if let Some(delayed) = plane.delayed {
             let nav = delayed.location.to_nav_target();
-            let is_circle = matches!(delayed.action, HeadingCommand::Circle(_));
-            if let (Ok(base_pos), Some(trigger_pos)) = (
-                state.resolve_nav_target(nav),
-                state.delayed_trigger_pos(delayed.location, is_circle, plane.dir),
-            ) {
+            if let Ok(delay_pos) = state.resolve_nav_target(nav) {
                 preview.existing_targets.push(nav);
-                let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, trigger_pos) {
+                let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, delay_pos) {
                     preview.existing_rays.push(PreviewRay {
                         origin: plane.pos,
                         entry_dir: plane.dir,
                         dir: plane.dir,
-                        stop_at: Some(trigger_pos),
+                        stop_at: Some(delay_pos),
                         touchdown_steps,
                     });
-                    let dist = chebyshev_dist(plane.pos, trigger_pos);
+                    let dist = chebyshev_dist(plane.pos, delay_pos);
                     touchdown_steps.map(|s| s.saturating_sub(dist))
                 } else {
                     touchdown_steps
@@ -305,7 +299,7 @@ fn command_preview(
                     match delayed.action {
                         HeadingCommand::TurnTo(dir) => {
                             preview.existing_rays.push(PreviewRay {
-                                origin: trigger_pos,
+                                origin: delay_pos,
                                 entry_dir: plane.dir,
                                 dir,
                                 stop_at: None,
@@ -314,11 +308,10 @@ fn command_preview(
                         }
                         HeadingCommand::Circle(circle_dir) => {
                             preview.existing_circle = Some(PreviewCircle {
-                                origin: trigger_pos,
+                                origin: delay_pos,
                                 entry_dir: plane.dir,
                                 circle_dir,
                                 touchdown_steps: remaining_steps,
-                                draw_origin: trigger_pos != base_pos,
                             });
                         }
                         HeadingCommand::Maintain => {}
@@ -334,7 +327,6 @@ fn command_preview(
                     entry_dir: plane.dir,
                     circle_dir,
                     touchdown_steps,
-                    draw_origin: false,
                 });
             }
             HeadingCommand::Maintain | HeadingCommand::TurnTo(_) => {
@@ -360,39 +352,35 @@ fn command_preview(
     };
 
     let resolve_delay_origin = |at: Option<DelayLocation>,
-                                is_circle: bool,
                                 preview: &mut CommandPreview|
-     -> Option<(Coord, Option<usize>, bool)> {
+     -> Option<(Coord, Option<usize>)> {
         match at {
             Some(loc) => {
                 let nav = loc.to_nav_target();
-                let base_pos = state.resolve_nav_target(nav).ok()?;
-                let trigger_pos = state.delayed_trigger_pos(loc, is_circle, plane.dir)?;
+                let pos = state.resolve_nav_target(nav).ok()?;
                 preview.active_delay_target = Some(nav);
-                let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, trigger_pos) {
+                let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, pos) {
                     preview.existing_rays.push(PreviewRay {
                         origin: plane.pos,
                         entry_dir: plane.dir,
                         dir: plane.dir,
-                        stop_at: Some(trigger_pos),
+                        stop_at: Some(pos),
                         touchdown_steps,
                     });
-                    let dist = chebyshev_dist(plane.pos, trigger_pos);
+                    let dist = chebyshev_dist(plane.pos, pos);
                     touchdown_steps.map(|s| s.saturating_sub(dist))
                 } else {
                     touchdown_steps
                 };
-                Some((trigger_pos, remaining_steps, trigger_pos != base_pos))
+                Some((pos, remaining_steps))
             }
-            None => Some((plane.pos, touchdown_steps, false)),
+            None => Some((plane.pos, touchdown_steps)),
         }
     };
 
     match *cmd {
         PlaneCommand::TurnTo { dir, at } => {
-            if let Some((origin, remaining_steps, _)) =
-                resolve_delay_origin(at, false, &mut preview)
-            {
+            if let Some((origin, remaining_steps)) = resolve_delay_origin(at, &mut preview) {
                 if remaining_steps != Some(0) {
                     preview.active_ray = Some(PreviewRay {
                         origin,
@@ -409,9 +397,7 @@ fn command_preview(
             steps,
             at,
         } => {
-            if let Some((origin, remaining_steps, _)) =
-                resolve_delay_origin(at, false, &mut preview)
-            {
+            if let Some((origin, remaining_steps)) = resolve_delay_origin(at, &mut preview) {
                 if remaining_steps != Some(0) {
                     let base = plane.planned_heading();
                     let dir = if clockwise {
@@ -430,10 +416,10 @@ fn command_preview(
             }
         }
         PlaneCommand::TurnTowards { target, at } => {
-            let origin = resolve_delay_origin(at, false, &mut preview);
+            let origin = resolve_delay_origin(at, &mut preview);
             if let Ok(target_pos) = state.resolve_nav_target(target) {
                 preview.active_target = Some(target);
-                if let Some((from, remaining_steps, _)) = origin {
+                if let Some((from, remaining_steps)) = origin {
                     if remaining_steps != Some(0) {
                         if let Some(dir) = Direction::towards(from, target_pos) {
                             preview.active_ray = Some(PreviewRay {
@@ -449,16 +435,13 @@ fn command_preview(
             }
         }
         PlaneCommand::Circle { dir, at } => {
-            if let Some((origin, remaining_steps, draw_origin)) =
-                resolve_delay_origin(at, true, &mut preview)
-            {
+            if let Some((origin, remaining_steps)) = resolve_delay_origin(at, &mut preview) {
                 if remaining_steps != Some(0) {
                     preview.active_circle = Some(PreviewCircle {
                         origin,
                         entry_dir: plane.dir,
                         circle_dir: dir,
                         touchdown_steps: remaining_steps,
-                        draw_origin,
                     });
                 }
             }
@@ -501,16 +484,13 @@ fn draw_preview_ray(
         cur_dir = cur_dir.step_toward(ray.dir);
         let (dx, dy) = cur_dir.delta();
         cur = Coord::new(cur.x + dx, cur.y + dy);
-        if !map.is_inside_strict(cur) {
+        if !map.is_inside_strict(cur) || ray.stop_at == Some(cur) {
             break;
         }
         let x = cur.x as usize;
         let y = cur.y as usize;
         if ray.touchdown_steps == Some(step) {
             grid[y][x] = RadarCell::new('>', '<', CellStyle::Touchdown);
-            break;
-        }
-        if ray.stop_at == Some(cur) {
             break;
         }
         let (ch0, ch1) = dir_line_chars(cur_dir);
@@ -525,13 +505,8 @@ fn draw_preview_circle(
     circle: PreviewCircle,
     line_style: CellStyle,
 ) {
-    if circle.touchdown_steps == Some(0) || !map.is_inside_strict(circle.origin) {
+    if circle.touchdown_steps == Some(0) {
         return;
-    }
-    if circle.draw_origin {
-        let ox = circle.origin.x as usize;
-        let oy = circle.origin.y as usize;
-        grid[oy][ox] = RadarCell::new('o', ' ', line_style);
     }
     let mut cur = circle.origin;
     let mut dir = circle.entry_dir;
@@ -546,7 +521,7 @@ fn draw_preview_circle(
         if !map.is_inside_strict(cur) {
             break;
         }
-        if cur == circle.origin && (!circle.draw_origin || circle.touchdown_steps != Some(step)) {
+        if cur == circle.origin {
             continue;
         }
         let x = cur.x as usize;
@@ -3407,7 +3382,6 @@ mod tests {
                 entry_dir: Direction::EAST,
                 circle_dir: CircleDir::Left,
                 touchdown_steps: None,
-                draw_origin: false,
             })
         );
         assert!(prev_e.existing_targets.contains(&NavTarget::Beacon(0)));
@@ -3436,7 +3410,6 @@ mod tests {
                 entry_dir: Direction::EAST,
                 circle_dir: CircleDir::Right,
                 touchdown_steps: None,
-                draw_origin: false,
             })
         );
         let grid_c = build_radar_cells(&state, Some('c'), &prev_c);
@@ -3619,8 +3592,7 @@ mod tests {
         assert_eq!(grid_ap_del[6][4].chars, ['-', '-']);
         assert_eq!(grid_ap_del[6][4].style, CellStyle::PreviewLine);
 
-        // 5c. Delayed circle at Airport 0 ('bcl@a0'): starts one cell SOUTH past Airport 0 at (3,7),
-        //     Airport 0 bright Red, CCW orbit (3,7), (4,7), (4,6) in bright Red (and returns over Airport 0).
+        // 5c. Delayed circle at Airport 0 ('bcl@a0'): Airport 0 bright Red, CCW orbit around (3,6).
         input.clear();
         for ch in ['b', 'c', 'l', '@', 'a', '0'] {
             input.push_char(ch);
@@ -3633,25 +3605,16 @@ mod tests {
         assert_eq!(
             prev_ap_circ.active_circle,
             Some(PreviewCircle {
-                origin: Coord::new(3, 7),
+                origin: Coord::new(3, 6),
                 entry_dir: Direction::SOUTH,
                 circle_dir: CircleDir::Left,
                 touchdown_steps: None,
-                draw_origin: true,
             })
         );
         let grid_ap_circ = build_radar_cells(&state, Some('b'), &prev_ap_circ);
-        assert_eq!(grid_ap_circ[5][3].chars, ['|', ' ']);
-        assert_eq!(grid_ap_circ[5][3].style, CellStyle::ExistingLine);
-        assert_eq!(grid_ap_circ[6][3].chars, ['^', '0']);
         assert_eq!(grid_ap_circ[6][3].style, CellStyle::PreviewTarget);
-        assert_eq!(grid_ap_circ[7][3].chars, ['o', ' ']);
-        assert_eq!(grid_ap_circ[7][3].style, CellStyle::PreviewLine);
-        assert_eq!(grid_ap_circ[7][4].chars, ['o', ' ']);
-        assert_eq!(grid_ap_circ[7][4].style, CellStyle::PreviewLine);
         assert_eq!(grid_ap_circ[6][4].chars, ['o', ' ']);
         assert_eq!(grid_ap_circ[6][4].style, CellStyle::PreviewLine);
-        assert_eq!(grid_ap_circ[5][4].style, CellStyle::EmptyDot);
 
         // 6. Delayed circle ('ac@b0'): approach leg Magenta, beacon *0 bright Red,
         //    no active ray, and bright Red CW orbit around *0: (6,5), (5,5), (5,4).
@@ -3670,7 +3633,6 @@ mod tests {
                 entry_dir: Direction::EAST,
                 circle_dir: CircleDir::Right,
                 touchdown_steps: None,
-                draw_origin: false,
             })
         );
         let grid_circ = build_radar_cells(&state, Some('a'), &prev_circ);
@@ -3817,7 +3779,6 @@ mod tests {
                 entry_dir: Direction::NORTH_EAST,
                 circle_dir: CircleDir::Right,
                 touchdown_steps: None,
-                draw_origin: false,
             })
         );
         let grid_cw = build_radar_cells(&state, Some('a'), &prev_default);
@@ -4770,63 +4731,5 @@ mod tests {
                 _ => unreachable!(),
             }
         }
-
-        // 3. Delayed circle at Airport 0 (6, 2, facing NORTH) from (4, 2) heading EAST:
-        //    goes 1 cell past Airport 0 to (7, 2) (dist = 3), then circles Right:
-        //    step 1=(7,3), step 2=(6,3), step 3=(6,2) heading NORTH -> safe landing on Airport 0!
-        let mut ap_state = GameState::new_empty(map.clone(), Rng::from_seed(3));
-        let mut ap_plane = make_plane(
-            0,
-            PlaneKind::Jet,
-            PlaneStatus::Marked,
-            Coord::new(4, 2),
-            6,
-            40,
-            Destination::Exit(0),
-            Destination::Airport(0),
-            false,
-        );
-        ap_plane.target_altitude = 0;
-        ap_plane.delayed = Some(DelayedCommand {
-            location: DelayLocation::Airport(0),
-            action: HeadingCommand::Circle(CircleDir::Right),
-        });
-        ap_state.airborne.push(ap_plane);
-
-        let mut ap_ci = CommandInput::new();
-        ap_ci.push_char('a');
-        let ap_prev = command_preview(&ap_state, &ap_ci, cursor, false, opts_on);
-        assert_eq!(ap_prev.existing_circle.unwrap().origin, Coord::new(7, 2));
-        assert_eq!(ap_prev.existing_circle.unwrap().touchdown_steps, Some(3));
-        assert!(ap_prev.existing_circle.unwrap().draw_origin);
-        let ap_grid = build_radar_cells(&ap_state, Some('a'), &ap_prev);
-        assert_eq!(ap_grid[2][5].chars, ['-', '-']);
-        assert_eq!(ap_grid[2][5].style, CellStyle::ExistingLine);
-        assert_eq!(ap_grid[2][7].chars, ['o', ' ']);
-        assert_eq!(ap_grid[2][7].style, CellStyle::ExistingLine);
-        assert_eq!(ap_grid[3][7].chars, ['o', ' ']);
-        assert_eq!(ap_grid[3][7].style, CellStyle::ExistingLine);
-        assert_eq!(ap_grid[3][6].chars, ['o', ' ']);
-        assert_eq!(ap_grid[3][6].style, CellStyle::ExistingLine);
-        assert_eq!(ap_grid[2][6].chars, ['^', '0']);
-        assert_eq!(ap_grid[2][6].style, CellStyle::Touchdown);
-
-        // Verify simulation parity: 6 ticks lands safely on Airport 0!
-        let mut ap_sim = GameState::new_empty(map.clone(), Rng::from_seed(3));
-        ap_sim.airborne.push(ap_state.airborne[0].clone());
-        for _ in 0..6 {
-            ap_sim.step();
-        }
-        assert_eq!(ap_sim.safe_planes, 1);
-        assert!(!ap_sim.is_over());
-
-        // Touching down exactly on the 1-cell-past trigger cell (alt = 3): marks '><' at (7,2), no orbit.
-        ap_state.airborne[0].altitude = 3;
-        let ap_prev_3 = command_preview(&ap_state, &ap_ci, cursor, false, opts_on);
-        assert!(ap_prev_3.existing_circle.is_none());
-        let ap_grid_3 = build_radar_cells(&ap_state, Some('a'), &ap_prev_3);
-        assert_eq!(ap_grid_3[2][7].chars, ['>', '<']);
-        assert_eq!(ap_grid_3[2][7].style, CellStyle::Touchdown);
-        assert_eq!(ap_grid_3[3][7].style, CellStyle::EmptyDot);
     }
 }

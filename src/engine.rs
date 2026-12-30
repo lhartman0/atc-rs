@@ -613,25 +613,6 @@ impl GameState {
         }
     }
 
-    /// Grid cell where a delayed maneuver triggers for a plane approaching along `approach_dir`.
-    ///
-    /// Beacons and non-circle airport turns trigger directly over the location; delayed circle
-    /// commands at an airport trigger one cell past the airport along `approach_dir`.
-    pub fn delayed_trigger_pos(
-        &self,
-        location: DelayLocation,
-        is_circle: bool,
-        approach_dir: Direction,
-    ) -> Option<Coord> {
-        let base_pos = self.resolve_nav_target(location.to_nav_target()).ok()?;
-        if is_circle && matches!(location, DelayLocation::Airport(_)) {
-            let (dx, dy) = approach_dir.delta();
-            Some(Coord::new(base_pos.x + dx, base_pos.y + dy))
-        } else {
-            Some(base_pos)
-        }
-    }
-
     /// Apply a validated command to the specified plane.
     ///
     /// Outside `--classic` mode, airborne `Unmarked` and `Ignored` planes are automatically
@@ -854,13 +835,13 @@ impl GameState {
                 plane.altitude -= 1;
             }
 
-            // Trigger delayed command when reaching its trigger cell (over the beacon/airport,
-            // or one cell past the airport along the approach heading for delayed circles).
+            // Trigger delayed command when directly over that beacon or airport.
             if let Some(delayed) = plane.delayed {
-                let is_circle = matches!(delayed.action, HeadingCommand::Circle(_));
-                if self.delayed_trigger_pos(delayed.location, is_circle, plane.dir)
-                    == Some(plane.pos)
-                {
+                let target_pos = match delayed.location {
+                    DelayLocation::Beacon(idx) => self.map.beacons.get(idx).map(|b| b.pos),
+                    DelayLocation::Airport(idx) => self.map.airports.get(idx).map(|a| a.pos),
+                };
+                if target_pos == Some(plane.pos) {
                     plane.heading_cmd = delayed.action;
                     plane.delayed = None;
                     if plane.status == PlaneStatus::Unmarked {
