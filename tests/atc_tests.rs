@@ -276,7 +276,6 @@ fn make_plane(
         origin: Destination::Exit(0),
         destination,
         on_ground,
-        move_parity: 0,
     }
 }
 
@@ -412,7 +411,8 @@ fn airport_takeoff_and_landing_rules() {
     assert_eq!(climbing.altitude, 2);
     assert_eq!(climbing.pos, Coord::new(20, 13));
 
-    // Prop plane takeoff: immediately leaves runway at alt 1, holds 1 tick, then climbs to alt 2.
+    // Prop plane takeoff on an even tick (clock == 4): immediately leaves runway at alt 1,
+    // holds on odd tick 5, then climbs to alt 2 on even tick 6.
     state.airborne.clear();
     let mut prop_waiting = make_plane(
         1,
@@ -429,18 +429,18 @@ fn airport_takeoff_and_landing_rules() {
         .apply_command('b', PlaneCommand::SetAltitude(4))
         .unwrap();
 
-    state.step(); // takeoff tick: moves immediately off runway to (20, 14) alt 1
+    state.step(); // tick 4 (even): moves immediately off runway to (20, 14) alt 1
     let p1 = state.find_plane('b').unwrap();
     assert!(!p1.on_ground);
     assert_eq!(p1.pos, Coord::new(20, 14));
     assert_eq!(p1.altitude, 1);
 
-    state.step(); // prop off-tick: holds at (20, 14) alt 1
+    state.step(); // tick 5 (odd): holds at (20, 14) alt 1
     let p2 = state.find_plane('b').unwrap();
     assert_eq!(p2.pos, Coord::new(20, 14));
     assert_eq!(p2.altitude, 1);
 
-    state.step(); // next move tick: advances to (20, 13) alt 2
+    state.step(); // tick 6 (even): advances to (20, 13) alt 2
     let p3 = state.find_plane('b').unwrap();
     assert_eq!(p3.pos, Coord::new(20, 13));
     assert_eq!(p3.altitude, 2);
@@ -2379,4 +2379,183 @@ fn finish_game_warns_and_still_prints_scoreboard_if_save_fails() {
     assert!(stdout.ends_with("No scores recorded yet.\n"));
 
     let _ = std::fs::remove_dir(&dir_path);
+}
+
+#[test]
+fn prop_planes_move_in_global_even_tick_lockstep() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+    let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+    // Prop 'A' starts airborne at tick 0 heading East from (5, 7).
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Prop,
+        Coord::new(5, 7),
+        Direction::EAST,
+        ENTRY_ALTITUDE,
+        Destination::Exit(2),
+        false,
+    ));
+
+    // Tick 1 (odd): Prop 'A' holds. Now add Prop 'B' on an odd tick at (5, 13).
+    state.step();
+    assert_eq!(state.clock, 1);
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(5, 7));
+
+    state.airborne.push(make_plane(
+        1,
+        PlaneKind::Prop,
+        Coord::new(5, 13),
+        Direction::EAST,
+        ENTRY_ALTITUDE,
+        Destination::Exit(2),
+        false,
+    ));
+
+    // Tick 2 (even): BOTH props move together in lockstep.
+    state.step();
+    assert_eq!(state.clock, 2);
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(6, 7));
+    assert_eq!(state.find_plane('b').unwrap().pos, Coord::new(6, 13));
+
+    // Tick 3 (odd): BOTH props hold together.
+    state.step();
+    assert_eq!(state.clock, 3);
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(6, 7));
+    assert_eq!(state.find_plane('b').unwrap().pos, Coord::new(6, 13));
+
+    // Tick 4 (even): BOTH props move together again.
+    state.step();
+    assert_eq!(state.clock, 4);
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(7, 7));
+    assert_eq!(state.find_plane('b').unwrap().pos, Coord::new(7, 13));
+}
+
+#[test]
+fn prop_takeoff_on_odd_tick_holds_at_altitude_zero_until_even_tick() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+    let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+    // Airport 0 is at (20, 15) facing North.
+    let mut prop_waiting = make_plane(
+        1,
+        PlaneKind::Prop,
+        Coord::new(20, 15),
+        Direction::NORTH,
+        0,
+        Destination::Exit(0),
+        true,
+    );
+    prop_waiting.origin = Destination::Airport(0);
+    state.ground.push(prop_waiting);
+
+    state
+        .apply_command('b', PlaneCommand::SetAltitude(4))
+        .unwrap();
+
+    // Tick 1 (odd): moved from ground to airborne, but skipped by even-tick prop rule.
+    state.step();
+    assert_eq!(state.clock, 1);
+    assert!(state.ground.is_empty());
+    let holding = state.find_plane('b').unwrap();
+    assert!(!holding.on_ground);
+    assert_eq!(holding.pos, Coord::new(20, 15));
+    assert_eq!(holding.altitude, 0);
+    assert_eq!(holding.fuel, 40);
+    assert_eq!(holding.info_line(), "B0 E0: Holding @ A0");
+
+    // While still at altitude 0 on the runway, non-altitude commands are rejected (matching BSD input.c),
+    // while altitude updates remain allowed.
+    assert!(state
+        .apply_command(
+            'b',
+            PlaneCommand::TurnTo {
+                dir: Direction::EAST,
+                at_beacon: None
+            }
+        )
+        .is_err());
+    assert!(state
+        .apply_command(
+            'b',
+            PlaneCommand::Circle {
+                dir: CircleDir::Right,
+                at_beacon: None
+            }
+        )
+        .is_err());
+    assert!(state.apply_command('b', PlaneCommand::Unmark).is_err());
+    assert!(state.apply_command('b', PlaneCommand::Ignore).is_err());
+    state
+        .apply_command('b', PlaneCommand::SetAltitude(5))
+        .unwrap();
+    assert_eq!(state.find_plane('b').unwrap().target_altitude, 5);
+
+    // Tick 2 (even): now climbs to alt 1, burns 1 fuel, and clears the runway.
+    state.step();
+    assert_eq!(state.clock, 2);
+    let lifted = state.find_plane('b').unwrap();
+    assert_eq!(lifted.pos, Coord::new(20, 14));
+    assert_eq!(lifted.altitude, 1);
+    assert_eq!(lifted.fuel, 39);
+    assert_eq!(lifted.info_line(), "B1 E0:");
+
+    // Tick 3 (odd): holds at (20, 14) alt 1.
+    state.step();
+    assert_eq!(state.clock, 3);
+    assert_eq!(state.find_plane('b').unwrap().pos, Coord::new(20, 14));
+    assert_eq!(state.find_plane('b').unwrap().altitude, 1);
+
+    // Tick 4 (even): climbs to (20, 13) alt 2.
+    state.step();
+    assert_eq!(state.clock, 4);
+    assert_eq!(state.find_plane('b').unwrap().pos, Coord::new(20, 13));
+    assert_eq!(state.find_plane('b').unwrap().altitude, 2);
+}
+
+#[test]
+fn prop_border_exit_spawn_steps_inward_on_next_even_tick() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+    let exit5 = map.exits[5].clone(); // (0, 13) heading East
+    let exit6 = map.exits[6].clone(); // (0, 7) heading East
+    let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+    // Spawn Prop 'A' at Exit 5 on even clock (0).
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Prop,
+        exit5.pos,
+        exit5.dir,
+        ENTRY_ALTITUDE,
+        Destination::Exit(2),
+        false,
+    ));
+
+    // Tick 1 (odd): Prop 'A' stays on the border exit cell.
+    state.step();
+    assert_eq!(state.clock, 1);
+    assert_eq!(state.find_plane('a').unwrap().pos, exit5.pos);
+
+    // Spawn Prop 'B' at Exit 6 on odd clock (1).
+    state.airborne.push(make_plane(
+        1,
+        PlaneKind::Prop,
+        exit6.pos,
+        exit6.dir,
+        ENTRY_ALTITUDE,
+        Destination::Exit(2),
+        false,
+    ));
+
+    // Tick 2 (even): BOTH props step 1 cell into the arena on the even tick.
+    state.step();
+    assert_eq!(state.clock, 2);
+    assert_eq!(
+        state.find_plane('a').unwrap().pos,
+        Coord::new(exit5.pos.x + 1, exit5.pos.y)
+    );
+    assert_eq!(
+        state.find_plane('b').unwrap().pos,
+        Coord::new(exit6.pos.x + 1, exit6.pos.y)
+    );
 }
