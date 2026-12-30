@@ -2855,7 +2855,10 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
     assert_eq!(p.status, PlaneStatus::Marked);
     assert!(p.delayed.is_none());
 
-    // 2. Ignored planes stay Ignored when a delayed airport command triggers.
+    // 2. Ignored planes stay Ignored when a delayed airport holding pattern triggers.
+    //    Airport 0 is at (20, 15) facing NORTH. Plane at (19, 15) heading EAST is already at the
+    //    CCW holding corner P1=(19,15), so on tick 1 it turns SOUTH into P2=(19,16) and loops via
+    //    P3=(20,16) -> P0=(20,15) heading NORTH (lined up with the runway), staying Ignored.
     let mut ign_state = GameState::new_empty(map.clone(), Rng::from_seed(1));
     ign_state.airborne.push(make_plane(
         0,
@@ -2880,13 +2883,16 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
         ign_state.find_plane('a').unwrap().info_line(),
         "a5 E4: Circle L @ a0"
     );
-    ign_state.step(); // reaches (20, 15)
-    ign_state.step(); // triggers Circle Left from EAST -> NORTH -> (20, 14), stays Ignored
+    ign_state.step(); // triggers at P1=(19,15) -> SOUTH -> (19,16), stays Ignored
     let p_ign = ign_state.find_plane('a').unwrap();
-    assert_eq!(p_ign.pos, Coord::new(20, 14));
-    assert_eq!(p_ign.dir, Direction::NORTH);
+    assert_eq!(p_ign.pos, Coord::new(19, 16));
+    assert_eq!(p_ign.dir, Direction::SOUTH);
     assert_eq!(p_ign.status, PlaneStatus::Ignored);
     assert_eq!(p_ign.heading_cmd, HeadingCommand::Circle(CircleDir::Left));
+    ign_state.step(); // EAST -> (20,16)
+    ign_state.step(); // NORTH -> (20,15) (Airport 0 on runway heading!)
+    assert_eq!(ign_state.find_plane('a').unwrap().pos, Coord::new(20, 15));
+    assert_eq!(ign_state.find_plane('a').unwrap().dir, Direction::NORTH);
 
     // 3. TurnTowards with delayed airport computes heading from the airport's coordinates.
     let mut tt_state = GameState::new_empty(map.clone(), Rng::from_seed(1));
@@ -3003,4 +3009,182 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
         .unwrap_err()
         .message
         .contains("classic mode"));
+}
+
+#[test]
+fn delayed_airport_circle_enters_runway_aligned_holding_pattern_from_all_directions() {
+    // Test both a cardinal runway (NORTH) and a diagonal runway (NORTH_EAST)
+    // across all 8 approach headings and both CircleDir::Right and CircleDir::Left.
+    let maps = [
+        (
+            "cardinal",
+            "update = 5; newplane = 5; width = 20; height = 20; exit: (0 10 d) (19 10 a); airport: (10 10 w);",
+        ),
+        (
+            "diagonal",
+            "update = 5; newplane = 5; width = 20; height = 20; exit: (0 10 d) (19 10 a); airport: (10 10 e);",
+        ),
+    ];
+
+    for (label, src) in maps {
+        let map = parse_map(label, src).unwrap();
+        let ap = &map.airports[0];
+        let r = ap.dir;
+
+        for circle_dir in [CircleDir::Right, CircleDir::Left] {
+            let r_out = match circle_dir {
+                CircleDir::Right => r.turn_cw(2),
+                CircleDir::Left => r.turn_ccw(2),
+            };
+            let r_back = r.turn_cw(4);
+            let (ox, oy) = r_out.delta();
+            let (bx, by) = r_back.delta();
+            let expected_orbit = [
+                ap.pos,
+                Coord::new(ap.pos.x + ox, ap.pos.y + oy),
+                Coord::new(ap.pos.x + ox + bx, ap.pos.y + oy + by),
+                Coord::new(ap.pos.x + bx, ap.pos.y + by),
+            ];
+
+            for dir_idx in 0..8u8 {
+                let approach = Direction::from_index(dir_idx);
+                let (dx, dy) = approach.delta();
+                let start = Coord::new(ap.pos.x - dx * 4, ap.pos.y - dy * 4);
+
+                // A. Level flight at alt 5: enters exact 4-cell orbit and passes over airport on runway heading every 4 ticks.
+                let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+                state.airborne.push(make_plane(
+                    0,
+                    PlaneKind::Jet,
+                    start,
+                    approach,
+                    5,
+                    Destination::Airport(0),
+                    false,
+                ));
+                state
+                    .apply_command(
+                        'a',
+                        PlaneCommand::Circle {
+                            dir: circle_dir,
+                            at: Some(DelayLocation::Airport(0)),
+                        },
+                    )
+                    .unwrap();
+
+                let mut prev_dir = approach;
+                let mut aligned_passes = 0usize;
+                let mut first_aligned_tick: Option<usize> = None;
+
+                for tick in 1..=16usize {
+                    state.step();
+                    assert!(
+                        !state.is_over(),
+                        "{label} {circle_dir:?} {approach:?} failed on tick {tick}: {:?}",
+                        state.game_over
+                    );
+                    let p = state.find_plane('a').unwrap();
+
+                    // Every heading transition must respect BSD 90° max turn per tick.
+                    let turn_steps = (p.dir.index() + 8 - prev_dir.index()) % 8;
+                    assert!(
+                        turn_steps <= 2 || turn_steps >= 6,
+                        "{label} {circle_dir:?} {approach:?} exceeded 90 deg turn ({prev_dir:?} -> {:?})",
+                        p.dir
+                    );
+                    prev_dir = p.dir;
+
+                    // Once inside the holding pattern (delayed cleared and Circle engaged), every cell must be in expected_orbit.
+                    if p.delayed.is_none() && p.heading_cmd == HeadingCommand::Circle(circle_dir) {
+                        assert!(
+                            expected_orbit.contains(&p.pos),
+                            "{label} {circle_dir:?} {approach:?} strayed to {:?} outside {:?}",
+                            p.pos,
+                            expected_orbit
+                        );
+                        if p.pos == ap.pos {
+                            assert_eq!(
+                                p.dir, r,
+                                "{label} {circle_dir:?} {approach:?} passed airport heading {:?}, expected {:?}",
+                                p.dir, r
+                            );
+                            aligned_passes += 1;
+                            first_aligned_tick.get_or_insert(tick);
+                        }
+                    }
+                }
+                assert!(
+                    aligned_passes >= 2,
+                    "{label} {circle_dir:?} {approach:?} expected >= 2 aligned runway passes, got {aligned_passes}"
+                );
+
+                // B. Descending to altitude 0 timed to `first_aligned_tick`: lands safely on Airport 0!
+                let land_ticks = first_aligned_tick.unwrap();
+                if land_ticks <= 9 {
+                    let mut land_state = GameState::new_empty(map.clone(), Rng::from_seed(2));
+                    land_state.airborne.push(make_plane(
+                        0,
+                        PlaneKind::Jet,
+                        start,
+                        approach,
+                        land_ticks as i32,
+                        Destination::Airport(0),
+                        false,
+                    ));
+                    land_state
+                        .apply_command(
+                            'a',
+                            PlaneCommand::Circle {
+                                dir: circle_dir,
+                                at: Some(DelayLocation::Airport(0)),
+                            },
+                        )
+                        .unwrap();
+                    land_state
+                        .apply_command('a', PlaneCommand::SetAltitude(0))
+                        .unwrap();
+                    for _ in 0..land_ticks {
+                        land_state.step();
+                    }
+                    assert!(
+                        !land_state.is_over(),
+                        "{label} {circle_dir:?} {approach:?} crashed instead of landing: {:?}",
+                        land_state.game_over
+                    );
+                    assert_eq!(land_state.safe_planes, 1);
+                }
+            }
+        }
+    }
+
+    // Diagonal runway too-close check: for NE runway at (10,10), NORTH approach (delta=7, Right)
+    // has entry trigger P2=(10,12). A plane already at (10,11) (past P2) is cleanly rejected.
+    let diag_map = parse_map(
+        "diag_close",
+        "update = 5; newplane = 5; width = 20; height = 20; exit: (0 10 d) (19 10 a); airport: (10 10 e);",
+    )
+    .unwrap();
+    let mut close_state = GameState::new_empty(diag_map, Rng::from_seed(1));
+    close_state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(10, 11),
+        Direction::NORTH,
+        5,
+        Destination::Airport(0),
+        false,
+    ));
+    assert_eq!(
+        close_state
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Right,
+                    at: Some(DelayLocation::Airport(0)),
+                },
+            )
+            .unwrap_err()
+            .message,
+        "Too close to airport to enter holding pattern"
+    );
 }

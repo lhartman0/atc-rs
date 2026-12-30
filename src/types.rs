@@ -198,6 +198,23 @@ pub enum HeadingCommand {
     Maintain,
     TurnTo(Direction),
     Circle(CircleDir),
+    /// Straight entry leg of `steps` moves along `dir` before transitioning to `Circle(circle_dir)`.
+    EnterCircle {
+        dir: Direction,
+        steps: u8,
+        circle_dir: CircleDir,
+    },
+}
+
+/// Entry plan for joining a runway-aligned 4-cell holding pattern at an airport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AirportCircleEntry {
+    /// Grid cell along the plane's flight path where the holding-pattern entry begins.
+    pub trigger_pos: Coord,
+    /// Heading flown for the entry leg (always within 90 degrees of the approach heading).
+    pub entry_dir: Direction,
+    /// Number of straight moves in `entry_dir` (1 or 2) before engaging `HeadingCommand::Circle`.
+    pub entry_steps: u8,
 }
 
 /// Navigation target referenced by `tt` (turn towards) commands.

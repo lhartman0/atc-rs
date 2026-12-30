@@ -56,7 +56,7 @@ All commands begin with a plane letter (`a`–`z`, case-insensitive).
 | `tL` / `tR` | Hard left / hard right (90°) |
 | `tt[abe*]<n>` | Turn towards airport / beacon / exit `#n` |
 | `c` / `cl` / `cr` | Circle (clockwise by default, or left/right) |
-| `a[b*a]<n>` / `@[b*a]<n>` | Append to any turn/circle to execute upon reaching beacon `#n` (or airport `#n`, unless `-c`) |
+| `a[b*a]<n>` / `@[b*a]<n>` | Append to any turn/circle to execute upon reaching beacon `#n` (or airport `#n`, unless `-c`; circles at airports enter a left/right holding pattern lined up with the runway) |
 | `m` / `i` / `u` | Mark / Ignore / Unmark plane (auto-marks on new altitude/turn/circle unless `-c`) |
 | `*` / `Tab` (empty) | Enter live beacon-placement mode (arrows/`hjkl`/click, `Enter` place, `Esc` cancel) |
 | `?` | Show valid next keys |
