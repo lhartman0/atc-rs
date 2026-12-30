@@ -142,6 +142,9 @@ impl RadarCell {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PreviewRay {
     origin: Coord,
+    /// Plane's heading upon entering `origin` (used to trace multi-tick turns > 90°).
+    entry_dir: Direction,
+    /// Final target heading of the ray.
     dir: Direction,
     /// Optional exclusive stop coordinate (used for approach legs ending at a delayed beacon).
     stop_at: Option<Coord>,
@@ -223,6 +226,7 @@ fn command_preview(
         if plane.on_ground {
             preview.existing_rays.push(PreviewRay {
                 origin: plane.pos,
+                entry_dir: plane.dir,
                 dir: plane.dir,
                 stop_at: None,
             });
@@ -236,6 +240,7 @@ fn command_preview(
                 if plane.dir.is_in_flight_path(plane.pos, beacon.pos) {
                     preview.existing_rays.push(PreviewRay {
                         origin: plane.pos,
+                        entry_dir: plane.dir,
                         dir: plane.dir,
                         stop_at: Some(beacon.pos),
                     });
@@ -244,6 +249,7 @@ fn command_preview(
                     HeadingCommand::TurnTo(dir) => {
                         preview.existing_rays.push(PreviewRay {
                             origin: beacon.pos,
+                            entry_dir: plane.dir,
                             dir,
                             stop_at: None,
                         });
@@ -271,6 +277,7 @@ fn command_preview(
             HeadingCommand::Maintain | HeadingCommand::TurnTo(_) => {
                 preview.existing_rays.push(PreviewRay {
                     origin: plane.pos,
+                    entry_dir: plane.dir,
                     dir: plane.planned_heading(),
                     stop_at: None,
                 });
@@ -297,6 +304,7 @@ fn command_preview(
                     if plane.dir.is_in_flight_path(plane.pos, beacon.pos) {
                         preview.existing_rays.push(PreviewRay {
                             origin: plane.pos,
+                            entry_dir: plane.dir,
                             dir: plane.dir,
                             stop_at: Some(beacon.pos),
                         });
@@ -312,6 +320,7 @@ fn command_preview(
             if let Some(origin) = resolve_delay_origin(at_beacon, &mut preview) {
                 preview.active_ray = Some(PreviewRay {
                     origin,
+                    entry_dir: plane.dir,
                     dir,
                     stop_at: None,
                 });
@@ -331,6 +340,7 @@ fn command_preview(
                 };
                 preview.active_ray = Some(PreviewRay {
                     origin,
+                    entry_dir: plane.dir,
                     dir,
                     stop_at: None,
                 });
@@ -344,6 +354,7 @@ fn command_preview(
                     if let Some(dir) = Direction::towards(from, target_pos) {
                         preview.active_ray = Some(PreviewRay {
                             origin: from,
+                            entry_dir: plane.dir,
                             dir,
                             stop_at: None,
                         });
@@ -373,28 +384,34 @@ fn command_preview(
     preview
 }
 
+fn dir_line_chars(dir: Direction) -> (char, char) {
+    match dir.delta() {
+        (_, 0) => ('-', '-'),
+        (0, _) => ('|', ' '),
+        (a, b) if a == b => ('\\', ' '),
+        _ => ('/', ' '),
+    }
+}
+
 fn draw_preview_ray(
     grid: &mut [Vec<RadarCell>],
     map: &AirspaceMap,
     ray: PreviewRay,
     style: CellStyle,
 ) {
-    let (dx, dy) = ray.dir.delta();
-    let (ch0, ch1) = match (dx, dy) {
-        (_, 0) => ('-', '-'),
-        (0, _) => ('|', ' '),
-        (a, b) if a == b => ('\\', ' '),
-        _ => ('/', ' '),
-    };
-    let mut cur = Coord::new(ray.origin.x + dx, ray.origin.y + dy);
-    while map.is_inside_strict(cur) {
-        if ray.stop_at == Some(cur) {
+    let mut cur = ray.origin;
+    let mut cur_dir = ray.entry_dir;
+    loop {
+        cur_dir = cur_dir.step_toward(ray.dir);
+        let (dx, dy) = cur_dir.delta();
+        cur = Coord::new(cur.x + dx, cur.y + dy);
+        if !map.is_inside_strict(cur) || ray.stop_at == Some(cur) {
             break;
         }
+        let (ch0, ch1) = dir_line_chars(cur_dir);
         let x = cur.x as usize;
         let y = cur.y as usize;
         grid[y][x] = RadarCell::new(ch0, ch1, style);
-        cur = Coord::new(cur.x + dx, cur.y + dy);
     }
 }
 
@@ -3711,5 +3728,339 @@ mod tests {
         input.push_char('a');
         let out_existing = render(&state, &input, opts_on);
         assert!(out_existing.contains(&styled_radar_token(CellStyle::ExistingLine, "o ")));
+    }
+
+    #[test]
+    fn command_preview_highlights_turns_over_90_degrees_accurately() {
+        use crate::types::DelayedCommand;
+
+        // Clean interior map (no beacons/airports obstructing cells) for exhaustive 64-pair simulation parity.
+        let clean_src = "\
+            update = 5; newplane = 5; width = 13; height = 13;\n\
+            exit: (0 6 d) (12 6 a) (6 0 x) (6 12 w);\n";
+        let clean_map = parse_map("preview_turn_parity", clean_src).unwrap();
+        let clean_cursor = BeaconCursor::new(&clean_map);
+        let opts_on = UiOptions {
+            highlight_commands: true,
+        };
+
+        // 1. Exhaustive 8x8 simulation parity: for every (entry_dir, target_dir) pair,
+        //    every highlighted PreviewLine cell matches the exact interior cells visited by GameState::step().
+        for start_idx in 0..8 {
+            for target_idx in 0..8 {
+                let start_dir = Direction::from_index(start_idx);
+                let target_dir = Direction::from_index(target_idx);
+
+                let mut sim = GameState::new_empty(clean_map.clone(), Rng::from_seed(1));
+                let mut plane = make_plane(
+                    0,
+                    PlaneKind::Jet,
+                    PlaneStatus::Marked,
+                    Coord::new(6, 6),
+                    7,
+                    60,
+                    Destination::Exit(0),
+                    Destination::Exit(1),
+                    false,
+                );
+                plane.dir = start_dir;
+                sim.airborne.push(plane);
+
+                let mut input = CommandInput::new();
+                input.push_char('a');
+                input.push_char('t');
+                input.push_char(target_dir.to_key());
+
+                let prev = command_preview(&sim, &input, clean_cursor, false, opts_on);
+                let grid = build_radar_cells(&sim, Some('a'), &prev);
+                let mut previewed: Vec<Coord> = Vec::new();
+                for (y, row) in grid.iter().enumerate() {
+                    for (x, cell) in row.iter().enumerate() {
+                        if cell.style == CellStyle::PreviewLine {
+                            previewed.push(Coord::new(x as i32, y as i32));
+                        }
+                    }
+                }
+
+                sim.apply_command(
+                    'a',
+                    PlaneCommand::TurnTo {
+                        dir: target_dir,
+                        at_beacon: None,
+                    },
+                )
+                .unwrap();
+                let mut visited: Vec<Coord> = Vec::new();
+                loop {
+                    sim.step();
+                    if sim.is_over() {
+                        break;
+                    }
+                    let pos = sim.find_plane('a').unwrap().pos;
+                    assert!(clean_map.is_inside_strict(pos));
+                    visited.push(pos);
+                }
+
+                previewed.sort_by_key(|c| (c.x, c.y));
+                visited.sort_by_key(|c| (c.x, c.y));
+                assert_eq!(
+                    previewed, visited,
+                    "Mismatch for start={:?} -> target={:?}",
+                    start_dir, target_dir
+                );
+            }
+        }
+
+        // 2. Exact intermediate and final glyphs for 180°, 135° CW, 135° CCW, and diagonal 180° turns.
+        let mut state = GameState::new_empty(clean_map.clone(), Rng::from_seed(2));
+        let mut plane = make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(5, 5),
+            7,
+            60,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        );
+        plane.dir = Direction::EAST;
+        state.airborne.push(plane);
+
+        // 180°: EAST -> WEST steps SOUTH to (5,6) with '| ', then WEST along row 6 with '--'.
+        let mut input = CommandInput::new();
+        for ch in ['a', 't', 'a'] {
+            input.push_char(ch);
+        }
+        let prev_180 = command_preview(&state, &input, clean_cursor, false, opts_on);
+        let grid_180 = build_radar_cells(&state, Some('a'), &prev_180);
+        assert_eq!(grid_180[6][5].chars, ['|', ' ']);
+        assert_eq!(grid_180[6][5].style, CellStyle::PreviewLine);
+        for x in 1..=4 {
+            assert_eq!(grid_180[6][x].chars, ['-', '-']);
+            assert_eq!(grid_180[6][x].style, CellStyle::PreviewLine);
+            // Row 5 straight behind the plane must NOT be highlighted.
+            assert_eq!(grid_180[5][x].style, CellStyle::EmptyDot);
+        }
+
+        // 135° CW: EAST -> SOUTH_WEST steps SOUTH to (5,6) '| ', then SW (4,7), (3,8), (2,9), (1,10) '/ '.
+        input.clear();
+        for ch in ['a', 't', 'z'] {
+            input.push_char(ch);
+        }
+        let prev_135_cw = command_preview(&state, &input, clean_cursor, false, opts_on);
+        let grid_135_cw = build_radar_cells(&state, Some('a'), &prev_135_cw);
+        assert_eq!(grid_135_cw[6][5].chars, ['|', ' ']);
+        assert_eq!(grid_135_cw[6][5].style, CellStyle::PreviewLine);
+        for (x, y) in [(4, 7), (3, 8), (2, 9), (1, 10)] {
+            assert_eq!(grid_135_cw[y][x].chars, ['/', ' ']);
+            assert_eq!(grid_135_cw[y][x].style, CellStyle::PreviewLine);
+        }
+        assert_eq!(grid_135_cw[6][4].style, CellStyle::EmptyDot);
+
+        // 135° CCW: EAST -> NORTH_WEST steps NORTH to (5,4) '| ', then NW (4,3), (3,2), (2,1) '\ '.
+        input.clear();
+        for ch in ['a', 't', 'q'] {
+            input.push_char(ch);
+        }
+        let prev_135_ccw = command_preview(&state, &input, clean_cursor, false, opts_on);
+        let grid_135_ccw = build_radar_cells(&state, Some('a'), &prev_135_ccw);
+        assert_eq!(grid_135_ccw[4][5].chars, ['|', ' ']);
+        assert_eq!(grid_135_ccw[4][5].style, CellStyle::PreviewLine);
+        for (x, y) in [(4, 3), (3, 2), (2, 1)] {
+            assert_eq!(grid_135_ccw[y][x].chars, ['\\', ' ']);
+            assert_eq!(grid_135_ccw[y][x].style, CellStyle::PreviewLine);
+        }
+        assert_eq!(grid_135_ccw[4][4].style, CellStyle::EmptyDot);
+
+        // Diagonal 180°: NORTH_EAST -> SOUTH_WEST steps SOUTH_EAST to (6,6) '\ ', then SW (5,7)..(1,11) '/ '.
+        state.airborne[0].dir = Direction::NORTH_EAST;
+        input.clear();
+        for ch in ['a', 't', 'z'] {
+            input.push_char(ch);
+        }
+        let prev_diag_180 = command_preview(&state, &input, clean_cursor, false, opts_on);
+        let grid_diag_180 = build_radar_cells(&state, Some('a'), &prev_diag_180);
+        assert_eq!(grid_diag_180[6][6].chars, ['\\', ' ']);
+        assert_eq!(grid_diag_180[6][6].style, CellStyle::PreviewLine);
+        for (x, y) in [(5, 7), (4, 8), (3, 9), (2, 10), (1, 11)] {
+            assert_eq!(grid_diag_180[y][x].chars, ['/', ' ']);
+            assert_eq!(grid_diag_180[y][x].style, CellStyle::PreviewLine);
+        }
+        assert_eq!(grid_diag_180[6][4].style, CellStyle::EmptyDot);
+
+        // 3. Existing immediate turn > 90° (Magenta) and relative turn > 90° from pending planned_heading (Red).
+        state.airborne[0].dir = Direction::EAST;
+        state.airborne[0].heading_cmd = HeadingCommand::TurnTo(Direction::WEST);
+        input.clear();
+        input.push_char('a');
+        let prev_existing_180 = command_preview(&state, &input, clean_cursor, false, opts_on);
+        let grid_existing_180 = build_radar_cells(&state, Some('a'), &prev_existing_180);
+        assert_eq!(grid_existing_180[6][5].chars, ['|', ' ']);
+        assert_eq!(grid_existing_180[6][5].style, CellStyle::ExistingLine);
+        assert_eq!(grid_existing_180[6][4].chars, ['-', '-']);
+        assert_eq!(grid_existing_180[6][4].style, CellStyle::ExistingLine);
+        assert_eq!(grid_existing_180[5][4].style, CellStyle::EmptyDot);
+
+        // Relative turn 'atrd' (right 90°) when plane.dir=EAST and planned_heading=SOUTH_EAST -> SOUTH_WEST (135° CW from EAST).
+        state.airborne[0].heading_cmd = HeadingCommand::TurnTo(Direction::SOUTH_EAST);
+        input.clear();
+        for ch in ['a', 't', 'r', 'd'] {
+            input.push_char(ch);
+        }
+        let prev_rel_135 = command_preview(&state, &input, clean_cursor, false, opts_on);
+        let grid_rel_135 = build_radar_cells(&state, Some('a'), &prev_rel_135);
+        assert_eq!(grid_rel_135[6][5].chars, ['|', ' ']);
+        assert_eq!(grid_rel_135[6][5].style, CellStyle::PreviewLine);
+        assert_eq!(grid_rel_135[7][4].chars, ['/', ' ']);
+        assert_eq!(grid_rel_135[7][4].style, CellStyle::PreviewLine);
+
+        // 4. Turn towards target behind plane ('atte0') and delayed > 90° turns (both active Red and existing Magenta).
+        let bcn_src = "\
+            update = 5; newplane = 5; width = 12; height = 10;\n\
+            exit: (0 4 d) (11 4 a) (5 0 x) (5 9 w);\n\
+            beacon: (6 4);\n";
+        let bcn_map = parse_map("preview_turn_delayed", bcn_src).unwrap();
+        let bcn_cursor = BeaconCursor::new(&bcn_map);
+        let mut bcn_state = GameState::new_empty(bcn_map.clone(), Rng::from_seed(3));
+        bcn_state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(2, 4),
+            7,
+            60,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        ));
+
+        // Turn towards Exit 0 (0, 4) directly behind plane at (2, 4) heading EAST -> 180° turn via (2, 5) then (1, 5).
+        input.clear();
+        for ch in ['a', 't', 't', 'e', '0'] {
+            input.push_char(ch);
+        }
+        let prev_tt = command_preview(&bcn_state, &input, bcn_cursor, false, opts_on);
+        let grid_tt = build_radar_cells(&bcn_state, Some('a'), &prev_tt);
+        assert_eq!(grid_tt[4][0].style, CellStyle::PreviewTarget);
+        assert_eq!(grid_tt[5][2].chars, ['|', ' ']);
+        assert_eq!(grid_tt[5][2].style, CellStyle::PreviewLine);
+        assert_eq!(grid_tt[5][1].chars, ['-', '-']);
+        assert_eq!(grid_tt[5][1].style, CellStyle::PreviewLine);
+        assert_eq!(grid_tt[4][1].style, CellStyle::EmptyDot);
+
+        // Active delayed 180° turn at beacon *0 ('ata@b0'): Magenta approach (3..=5, 4) stays intact,
+        // Red intermediate step at (6, 5) '| ', Red return leg (5..=1, 5) '--', matching GameState::step().
+        input.clear();
+        for ch in ['a', 't', 'a', '@', 'b', '0'] {
+            input.push_char(ch);
+        }
+        let prev_del_180 = command_preview(&bcn_state, &input, bcn_cursor, false, opts_on);
+        let grid_del_180 = build_radar_cells(&bcn_state, Some('a'), &prev_del_180);
+        for cell in &grid_del_180[4][3..=5] {
+            assert_eq!(cell.chars, ['-', '-']);
+            assert_eq!(cell.style, CellStyle::ExistingLine);
+        }
+        assert_eq!(grid_del_180[4][6].style, CellStyle::PreviewTarget);
+        assert_eq!(grid_del_180[5][6].chars, ['|', ' ']);
+        assert_eq!(grid_del_180[5][6].style, CellStyle::PreviewLine);
+        for cell in &grid_del_180[5][1..=5] {
+            assert_eq!(cell.chars, ['-', '-']);
+            assert_eq!(cell.style, CellStyle::PreviewLine);
+        }
+
+        // Verify delayed 180° turn matches actual simulation step-for-step.
+        let mut sim_del = GameState::new_empty(bcn_map.clone(), Rng::from_seed(4));
+        sim_del.airborne.push(bcn_state.airborne[0].clone());
+        sim_del
+            .apply_command(
+                'a',
+                PlaneCommand::TurnTo {
+                    dir: Direction::WEST,
+                    at_beacon: Some(0),
+                },
+            )
+            .unwrap();
+        let mut sim_visited = Vec::new();
+        loop {
+            sim_del.step();
+            if sim_del.is_over() {
+                break;
+            }
+            sim_visited.push(sim_del.find_plane('a').unwrap().pos);
+        }
+        let expected_del_path = vec![
+            Coord::new(3, 4),
+            Coord::new(4, 4),
+            Coord::new(5, 4),
+            Coord::new(6, 4),
+            Coord::new(6, 5),
+            Coord::new(5, 5),
+            Coord::new(4, 5),
+            Coord::new(3, 5),
+            Coord::new(2, 5),
+            Coord::new(1, 5),
+        ];
+        assert_eq!(sim_visited, expected_del_path);
+
+        // Existing delayed 180° turn in Magenta.
+        bcn_state.airborne[0].delayed = Some(DelayedCommand {
+            beacon: 0,
+            action: HeadingCommand::TurnTo(Direction::WEST),
+        });
+        input.clear();
+        input.push_char('a');
+        let prev_ex_del = command_preview(&bcn_state, &input, bcn_cursor, false, opts_on);
+        let grid_ex_del = build_radar_cells(&bcn_state, Some('a'), &prev_ex_del);
+        assert_eq!(grid_ex_del[4][4].style, CellStyle::ExistingLine);
+        assert_eq!(grid_ex_del[4][6].style, CellStyle::ExistingTarget);
+        assert_eq!(grid_ex_del[5][6].chars, ['|', ' ']);
+        assert_eq!(grid_ex_del[5][6].style, CellStyle::ExistingLine);
+        assert_eq!(grid_ex_del[5][5].chars, ['-', '-']);
+        assert_eq!(grid_ex_del[5][5].style, CellStyle::ExistingLine);
+
+        // 5. Border clipping on intermediate 90° step:
+        //    (a) Plane at (5, 1) facing WEST commanded 'atd' (180°) steps NORTH into top border (5, 0) and stops.
+        let mut clip_state = GameState::new_empty(clean_map.clone(), Rng::from_seed(5));
+        let mut top_plane = make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(5, 1),
+            7,
+            40,
+            Destination::Exit(1),
+            Destination::Exit(0),
+            false,
+        );
+        top_plane.dir = Direction::WEST;
+        clip_state.airborne.push(top_plane);
+
+        input.clear();
+        for ch in ['a', 't', 'd'] {
+            input.push_char(ch);
+        }
+        let prev_clip = command_preview(&clip_state, &input, clean_cursor, false, opts_on);
+        let grid_clip = build_radar_cells(&clip_state, Some('a'), &prev_clip);
+        assert_eq!(grid_clip[0][5].style, CellStyle::Border);
+        assert!(grid_clip
+            .iter()
+            .flatten()
+            .all(|cell| cell.style != CellStyle::PreviewLine));
+
+        //    (b) Plane just spawned on Exit 0 at (0, 6) facing EAST commanded 'ata' (180°)
+        //        steps SOUTH along left border (0, 7) and immediately leaves arena.
+        clip_state.airborne[0].pos = Coord::new(0, 6);
+        clip_state.airborne[0].dir = Direction::EAST;
+        input.clear();
+        for ch in ['a', 't', 'a'] {
+            input.push_char(ch);
+        }
+        let prev_exit_clip = command_preview(&clip_state, &input, clean_cursor, false, opts_on);
+        let grid_exit_clip = build_radar_cells(&clip_state, Some('a'), &prev_exit_clip);
+        assert!(grid_exit_clip
+            .iter()
+            .flatten()
+            .all(|cell| cell.style != CellStyle::PreviewLine));
     }
 }
