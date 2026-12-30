@@ -143,7 +143,7 @@ pub fn format_score_table(entries: &[ScoreEntry]) -> String {
     out
 }
 
-/// Print the end-of-game summary, record the score for completed official games,
+/// Print the end-of-game summary, record the score for official games,
 /// and print the regular high-score table.
 pub fn finish_game<W: Write, E: Write>(
     game_name: &str,
@@ -171,7 +171,7 @@ pub fn finish_game<W: Write, E: Write>(
         )?;
     }
 
-    let scores = if is_official && !res.quit_early {
+    let scores = if is_official {
         let entry = ScoreEntry {
             user: username,
             game: res.score_game_name,

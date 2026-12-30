@@ -1676,12 +1676,42 @@ fn finish_game_records_score_and_prints_regular_scoreboard() {
 }
 
 #[test]
-fn finish_game_prints_scoreboard_without_recording_on_early_quit_or_custom_map() {
-    let path = temp_score_path("no_record");
+fn finish_game_records_early_quit_on_official_map_and_skips_custom_map() {
+    let path = temp_score_path("early_quit_and_custom");
 
-    // Early quit with no prior scores prints the empty regular scoreboard message.
+    // Custom map with no prior scores does not record and prints empty scoreboard message.
     let mut out_empty = Vec::new();
     let mut err_empty = Vec::new();
+    finish_game(
+        "custom",
+        false,
+        RunResult {
+            safe_planes: 99,
+            time_ticks: 10,
+            real_secs: 5,
+            beacons_added: 0,
+            score_game_name: "custom".to_string(),
+            quit_early: false,
+            reason: None,
+        },
+        &path,
+        "tester".to_string(),
+        &mut out_empty,
+        &mut err_empty,
+    )
+    .unwrap();
+
+    let stdout_empty = String::from_utf8(out_empty).unwrap();
+    assert!(err_empty.is_empty());
+    assert_eq!(
+        stdout_empty,
+        "Game 'custom': 99 plane(s) safe in 10 ticks.\n\nNo scores recorded yet.\n"
+    );
+    assert!(load_scores(&path).is_empty());
+
+    // Early quit on an official map records the score and prints it on the scoreboard.
+    let mut out_quit = Vec::new();
+    let mut err_quit = Vec::new();
     finish_game(
         "default",
         true,
@@ -1696,32 +1726,25 @@ fn finish_game_prints_scoreboard_without_recording_on_early_quit_or_custom_map()
         },
         &path,
         "quitter".to_string(),
-        &mut out_empty,
-        &mut err_empty,
+        &mut out_quit,
+        &mut err_quit,
     )
     .unwrap();
 
-    let stdout_empty = String::from_utf8(out_empty).unwrap();
-    assert!(err_empty.is_empty());
+    let stdout_quit = String::from_utf8(out_quit).unwrap();
+    assert!(err_quit.is_empty());
+    let expected_table = format_score_table(&load_scores(&path));
     assert_eq!(
-        stdout_empty,
-        "Game 'default': 3 plane(s) safe in 50 ticks.\n\nNo scores recorded yet.\n"
+        stdout_quit,
+        format!(
+            "Game 'default': 3 plane(s) safe in 50 ticks.\n\n{}",
+            expected_table
+        )
     );
-    assert!(load_scores(&path).is_empty());
+    assert!(stdout_quit.contains("quitter"));
+    assert_eq!(load_scores(&path).len(), 1);
 
-    // Seed an existing official score, then exit from a custom map.
-    record_score(
-        &path,
-        ScoreEntry {
-            user: "ace".to_string(),
-            game: "easy".to_string(),
-            safe_planes: 10,
-            time_ticks: 100,
-            real_secs: 60,
-        },
-    )
-    .unwrap();
-
+    // Exiting a custom map still prints existing official scores without adding the custom run.
     let mut out_custom = Vec::new();
     let mut err_custom = Vec::new();
     finish_game(
@@ -1745,7 +1768,7 @@ fn finish_game_prints_scoreboard_without_recording_on_early_quit_or_custom_map()
 
     let stdout_custom = String::from_utf8(out_custom).unwrap();
     assert!(err_custom.is_empty());
-    assert!(stdout_custom.contains("ace"));
+    assert!(stdout_custom.contains("quitter"));
     assert!(!stdout_custom.contains("tester"));
     assert_eq!(load_scores(&path).len(), 1);
 
