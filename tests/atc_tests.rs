@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use atc_rs::command::{CommandInput, SubmitOutcome};
 use atc_rs::engine::{
     beacon_milestone, BeaconPlacementError, GameOverReason, GameState, Plane, PlaneCommand,
-    ENTRY_ALTITUDE, LOW_FUEL_THRESHOLD, SPAWN_CLEARANCE,
+    ENTRY_ALTITUDE, FAST_FORWARD_MAX_TICKS, LOW_FUEL_THRESHOLD, SPAWN_CLEARANCE,
 };
 use atc_rs::map::{builtin_game_names, load_builtin_map, parse_map, BUILTIN_GAMES};
 use atc_rs::rng::Rng;
@@ -4003,4 +4003,59 @@ fn auto_ignore_is_off_by_default_and_disabled_when_combined_with_classic_mode() 
             "{label}"
         );
     }
+}
+
+#[test]
+fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+
+    // Matches manual stepping on a seeded game: stops on the exact spawn tick.
+    let mut ff = GameState::new(map.clone(), Rng::from_seed(42));
+    let mut manual = GameState::new(map.clone(), Rng::from_seed(42));
+    assert_eq!(ff.planes_spawned, 1);
+    assert!(ff.last_spawned.is_some());
+    let ticks = ff.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert!(ticks >= 1);
+    assert_eq!(ff.planes_spawned, 2);
+    let mut manual_ticks = 0;
+    while manual.planes_spawned == 1 {
+        manual.step();
+        manual_ticks += 1;
+    }
+    assert_eq!(ticks, manual_ticks);
+    assert_eq!(ff.clock, manual.clock);
+    assert_eq!(ff.last_spawned, manual.last_spawned);
+
+    // Never spawns on an empty deterministic state: the cap bounds the loop.
+    let mut empty = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    assert_eq!(empty.step_until_next_plane(25), 25);
+    assert_eq!(empty.clock, 25);
+    assert_eq!(empty.planes_spawned, 0);
+
+    // Stops as soon as the game ends.
+    let mut doomed = GameState::new_empty(map, Rng::from_seed(1));
+    for (id, x, dir) in [(0u8, 10, Direction::EAST), (1u8, 13, Direction::WEST)] {
+        doomed.airborne.push(Plane {
+            id,
+            kind: PlaneKind::Jet,
+            status: PlaneStatus::Marked,
+            pos: Coord::new(x, 7),
+            dir,
+            heading_cmd: HeadingCommand::Maintain,
+            delayed: None,
+            altitude: 7,
+            target_altitude: 7,
+            fuel: 40,
+            origin: Destination::Exit(0),
+            destination: Destination::Exit(1),
+            on_ground: false,
+        });
+    }
+    assert_eq!(doomed.step_until_next_plane(FAST_FORWARD_MAX_TICKS), 1);
+    assert!(matches!(
+        doomed.game_over,
+        Some(GameOverReason::Collision { .. })
+    ));
+    // Further calls are no-ops once the game is over.
+    assert_eq!(doomed.step_until_next_plane(FAST_FORWARD_MAX_TICKS), 0);
 }

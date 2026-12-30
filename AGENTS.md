@@ -88,7 +88,7 @@ Always run formatting, clippy (with `-D warnings`), and the full test suite befo
 - Terminal raw mode, alternate screen, cursor visibility, and mouse capture are managed exclusively through the RAII `TerminalGuard` in `src/ui.rs` so terminal state is always restored on exit or error.
 
 ### Game Modes & Classic Parity
-- **Default mode** adds enhancements over original BSD `atc`: earned live beacons (exponential milestones `3, 9, 21, 45, ...`, tagged as `<game>+<n>b` in scores), delayed airport commands/holding patterns, auto-marking unmarked/ignored planes on non-delayed altitude, turn, or circle changes, and active-command plane highlighting.
+- **Default mode** adds enhancements over original BSD `atc`: earned live beacons (exponential milestones `3, 9, 21, 45, ...`, tagged as `<game>+<n>b` in scores), delayed airport commands/holding patterns, auto-marking unmarked/ignored planes on non-delayed altitude, turn, or circle changes, active-command plane highlighting, and empty-prompt `>` fast-forward until the next plane spawns (`GameState::step_until_next_plane`, capped at `FAST_FORWARD_MAX_TICKS`).
 - **Opt-in `-i` / `--auto-ignore` (`GameState::auto_ignore`)**: Off by default and overridden by `-c`. Automatically ignores planes placed on a safe exit/landing course and unmarks marked/previously-safe planes on off-course delayed commands (with bottom status-bar feedback).
 - **Classic mode (`-c` / `--classic`)** must cleanly disable all non-classic enhancements (`GameState::classic_mode`, `CommandInput::classic_mode`, including `-i` / `--auto-ignore`). Any new non-classic UX enhancement should respect `classic_mode` or be opt-in behind a flag like `UiOptions::highlight_commands` (`-H` / `--highlight`).
 - Preserve core BSD simulation invariants:

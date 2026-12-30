@@ -15,6 +15,9 @@ pub const EXIT_ALTITUDE: i32 = 9;
 pub const SPAWN_CLEARANCE: i32 = 4;
 pub const LOW_FUEL_THRESHOLD: i32 = 15;
 pub const MAX_PLANES: usize = 26;
+/// Upper bound on ticks a single fast-forward-to-next-plane (`>`) may advance, guarding against
+/// states where no plane can ever spawn.
+pub const FAST_FORWARD_MAX_TICKS: u32 = 1000;
 pub const INITIAL_BEACON_COST: u32 = 3;
 
 /// Cumulative safe planes required to earn the next beacon credit (`earned_count` already earned).
@@ -303,6 +306,10 @@ pub struct GameState {
     pub beacons_added: usize,
     pub next_plane_tick: u32,
     pub next_plane_id: u8,
+    /// Total planes successfully spawned this game (used to detect new arrivals).
+    pub planes_spawned: u32,
+    /// Display letter of the most recently spawned plane, if any.
+    pub last_spawned: Option<char>,
     pub airborne: Vec<Plane>,
     pub ground: Vec<Plane>,
     pub game_over: Option<GameOverReason>,
@@ -322,6 +329,8 @@ impl GameState {
             beacons_added: 0,
             next_plane_tick: 0,
             next_plane_id: 0,
+            planes_spawned: 0,
+            last_spawned: None,
             airborne: Vec::new(),
             ground: Vec::new(),
             game_over: None,
@@ -346,6 +355,8 @@ impl GameState {
             beacons_added: 0,
             next_plane_tick: u32::MAX,
             next_plane_id: 0,
+            planes_spawned: 0,
+            last_spawned: None,
             airborne: Vec::new(),
             ground: Vec::new(),
             game_over: None,
@@ -625,6 +636,11 @@ impl GameState {
             }
         }
 
+        self.planes_spawned = self.planes_spawned.saturating_add(1);
+        self.last_spawned = Some(match kind {
+            PlaneKind::Jet => (b'a' + id) as char,
+            PlaneKind::Prop => (b'A' + id) as char,
+        });
         true
     }
 
@@ -1228,5 +1244,18 @@ impl GameState {
                 self.next_plane_tick = self.clock.saturating_add(1);
             }
         }
+    }
+
+    /// Advance the clock tick-by-tick until a new plane spawns, the game ends, or `max_ticks`
+    /// ticks have elapsed. Returns the number of ticks advanced. Non-classic enhancement backing
+    /// the interactive `>` command.
+    pub fn step_until_next_plane(&mut self, max_ticks: u32) -> u32 {
+        let start_spawned = self.planes_spawned;
+        let mut ticks = 0;
+        while ticks < max_ticks && !self.is_over() && self.planes_spawned == start_spawned {
+            self.step();
+            ticks += 1;
+        }
+        ticks
     }
 }
