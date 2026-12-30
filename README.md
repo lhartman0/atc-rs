@@ -13,7 +13,8 @@ A faithful Rust port of the classic BSD Games **Air Traffic Controller (`atc`)**
 - **Classic interactive single-key command completion**:
   - Supports all immediate (`a`, `ac`/`a+`, `ad`/`a-`, `m`, `i`, `u`) and delayable (`c`, `cl`, `cr`, `t<dir>`, `tl`/`t-`, `tr`/`t+`, `tL`, `tR`, `tt[abe*]`) commands plus beacon delays (`abN` / `@bN`).
   - Live `?` context-sensitive help, token-level `Backspace`, empty `Enter` fast-forward, and `Ctrl-L` redraw.
-- **Earned live beacons**: Earn beacon credits on an exponential curve (`3, 9, 21, 45, ...` safe planes), then press `*` or `Tab` to place new beacons live on the radar with arrow/`hjkl` keys or mouse click (up to 10 total beacons `*0`–`*9`). High scores from runs with placed beacons are tagged (e.g., `default+2b`). Pass `-c` (`--classic`) to disable earned live beacons and play with original BSD rules.
+- **Earned live beacons**: Earn beacon credits on an exponential curve (`3, 9, 21, 45, ...` safe planes), then press `*` or `Tab` to place new beacons live on the radar with arrow/`hjkl` keys or mouse click (up to 10 total beacons `*0`–`*9`). High scores from runs with placed beacons are tagged (e.g., `default+2b`).
+- **Auto-marking on new flight commands**: In default mode, unmarked and ignored planes automatically re-mark when given a non-delayed altitude or turn command that changes their flight plan (delayed `@bN` commands and circling do not auto-mark). Pass `-c` (`--classic`) to disable earned live beacons and command auto-marking and play with original BSD rules.
 - **Classic CLI options** (`-u`/`-?`, `-l`, `-s`/`-t`, `-p`, `-c`/`--classic`, `-g`/`-f <game>`, `-r <seed>`) and high-score tracking.
 
 ## Quick Start
@@ -25,7 +26,7 @@ cargo run -- -l
 # Play the default airspace
 cargo run
 
-# Play with original BSD rules (earned live beacons disabled)
+# Play with original BSD rules (disables earned live beacons and command auto-marking)
 cargo run -- -c
 
 # Play a specific game with a deterministic seed
@@ -51,7 +52,7 @@ All commands begin with a plane letter (`a`–`z`, case-insensitive).
 | `tt[abe*]<n>` | Turn towards airport / beacon / exit `#n` |
 | `c` / `cl` / `cr` | Circle (clockwise by default, or left/right) |
 | `ab<n>` / `@b<n>` | Append to any turn/circle to execute upon reaching beacon `#n` |
-| `m` / `i` / `u` | Mark / Ignore / Unmark plane |
+| `m` / `i` / `u` | Mark / Ignore / Unmark plane (auto-marks on new altitude/turn unless `-c`) |
 | `*` / `Tab` (empty) | Enter live beacon-placement mode (arrows/`hjkl`/click, `Enter` place, `Esc` cancel) |
 | `?` | Show valid next keys |
 | `Enter` (empty) | Advance clock immediately (fast-forward) |

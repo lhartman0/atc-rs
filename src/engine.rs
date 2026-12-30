@@ -320,7 +320,7 @@ impl GameState {
         }
     }
 
-    /// Enable or disable classic BSD rules (disables earned live beacons).
+    /// Enable or disable classic BSD rules (disables earned live beacons and auto-marking on flight commands).
     pub fn with_classic_mode(mut self, classic: bool) -> Self {
         self.classic_mode = classic;
         self
@@ -610,6 +610,10 @@ impl GameState {
     }
 
     /// Apply a validated command to the specified plane.
+    ///
+    /// Outside `--classic` mode, airborne `Unmarked` and `Ignored` planes are automatically
+    /// re-marked when a non-delayed altitude or turn command changes their flight plan
+    /// (target altitude, effective heading, stopping a circle, or cancelling a delayed command).
     pub fn apply_command(
         &mut self,
         plane_letter: char,
@@ -704,11 +708,15 @@ impl GameState {
             _ => None,
         };
 
+        let auto_mark = !self.classic_mode;
         let p = self.find_plane_mut(plane_letter).unwrap();
         match cmd {
             PlaneCommand::SetAltitude(alt) => {
                 if !(0..=MAX_ALTITUDE).contains(&alt) {
                     return Err(CommandError::new("Altitude must be between 0 and 9"));
+                }
+                if auto_mark && alt != p.target_altitude {
+                    p.status = PlaneStatus::Marked;
                 }
                 p.target_altitude = alt;
             }
@@ -717,12 +725,18 @@ impl GameState {
                 if next > MAX_ALTITUDE {
                     return Err(CommandError::new("Cannot climb above 9000 feet"));
                 }
+                if auto_mark && next != p.target_altitude {
+                    p.status = PlaneStatus::Marked;
+                }
                 p.target_altitude = next;
             }
             PlaneCommand::Descend(delta) => {
                 let next = p.altitude - delta;
                 if next < 0 {
                     return Err(CommandError::new("Cannot descend below 0 feet"));
+                }
+                if auto_mark && next != p.target_altitude {
+                    p.status = PlaneStatus::Marked;
                 }
                 p.target_altitude = next;
             }
@@ -747,6 +761,13 @@ impl GameState {
                         action,
                     });
                 } else {
+                    let is_turn = !matches!(cmd, PlaneCommand::Circle { .. });
+                    let heading_changed = p.delayed.is_some()
+                        || matches!(p.heading_cmd, HeadingCommand::Circle(_))
+                        || action != HeadingCommand::TurnTo(p.planned_heading());
+                    if auto_mark && is_turn && heading_changed {
+                        p.status = PlaneStatus::Marked;
+                    }
                     p.delayed = None;
                     p.heading_cmd = action;
                 }
