@@ -1,5 +1,11 @@
 use crate::engine::PlaneCommand;
-use crate::types::{CircleDir, DelayLocation, DelayOffset, DelayTrigger, Direction, NavTarget};
+use crate::types::{
+    AltitudeAction, CircleDir, DelayLocation, DelayOffset, DelayTrigger, Direction, NavTarget,
+};
+
+/// Maximum number of clock ticks accepted by tick-delayed commands (`1..=999`).
+pub const MAX_DELAY_TICKS: u32 = 999;
+const MAX_DELAY_TICK_DIGITS: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavKind {
@@ -29,6 +35,8 @@ enum ParserState {
     DelayObj,
     DelayNum { kind: DelayKind },
     DelayOffset,
+    DelayTicksFirst,
+    DelayTicks { ticks: u32, digits: u8 },
     Done,
 }
 
@@ -119,25 +127,43 @@ impl CommandInput {
     }
 
     pub fn display_text(&self) -> String {
-        let delay_preposition = self
-            .current()
-            .command
-            .as_ref()
-            .and_then(PlaneCommand::delay_trigger)
-            .map(|trig| match trig.offset {
-                DelayOffset::Before => "1 before ",
-                DelayOffset::At => "at ",
-                DelayOffset::After => "1 after ",
-            });
+        let cur_state = self.current().state;
+        let delay_preposition = if matches!(
+            cur_state,
+            ParserState::DelayTicksFirst | ParserState::DelayTicks { .. }
+        ) {
+            Some("after ")
+        } else {
+            self.current()
+                .command
+                .as_ref()
+                .and_then(PlaneCommand::delay_trigger)
+                .and_then(DelayTrigger::location_and_offset)
+                .map(|(_, offset)| match offset {
+                    DelayOffset::Before => "1 before ",
+                    DelayOffset::At => "at ",
+                    DelayOffset::After => "1 after ",
+                })
+        };
         let mut out = String::new();
         for f in &self.stack {
             if f.state == ParserState::DelayObj {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
                 if let Some(prep) = delay_preposition {
                     out.push_str(prep);
                     continue;
                 }
             }
             out.push_str(&f.display);
+        }
+        if let ParserState::DelayTicks { ticks, .. } = cur_state {
+            if ticks == 1 {
+                out.push_str("1 tick");
+            } else {
+                out.push_str(&format!("{} ticks", ticks));
+            }
         }
         out
     }
@@ -172,7 +198,7 @@ impl CommandInput {
                 if self.classic_mode {
                     "l(eft) r(ight) a/@ (at beacon) <Enter>"
                 } else {
-                    "l(eft) r(ight) a/@ (at beacon/airport) <Enter>"
+                    "l(eft) r(ight) a/@ (at beacon/airport or ticks) <Enter>"
                 }
             }
             ParserState::TurnMode => {
@@ -182,7 +208,7 @@ impl CommandInput {
                 if self.classic_mode {
                     "wedcxzq (angle) a/@ (at beacon) <Enter>"
                 } else {
-                    "wedcxzq (angle) a/@ (at beacon/airport) <Enter>"
+                    "wedcxzq (angle) a/@ (at beacon/airport or ticks) <Enter>"
                 }
             }
             ParserState::TurnTowardsKind => "a(irport) b/*(beacon) e(xit)",
@@ -191,14 +217,14 @@ impl CommandInput {
                 if self.classic_mode {
                     "a/@ (at beacon) <Enter>"
                 } else {
-                    "a/@ (at beacon/airport) <Enter>"
+                    "a/@ (at beacon/airport or ticks) <Enter>"
                 }
             }
             ParserState::DelayObj => {
                 if self.classic_mode {
                     "b/* (beacon)"
                 } else {
-                    "a(irport) b/*(beacon)"
+                    "a(irport) b/*(beacon) 1-9/t(icks)"
                 }
             }
             ParserState::DelayNum { kind } => match kind {
@@ -206,6 +232,14 @@ impl CommandInput {
                 DelayKind::Airport => "0-9 (airport number)",
             },
             ParserState::DelayOffset => "b(efore) a(fter) <Enter>",
+            ParserState::DelayTicksFirst => "1-9 (ticks)",
+            ParserState::DelayTicks { digits, .. } => {
+                if digits < MAX_DELAY_TICK_DIGITS {
+                    "0-9 (more ticks) <Enter>"
+                } else {
+                    "<Enter> to execute | . tick | <Backspace> to edit"
+                }
+            }
             ParserState::Done => "<Enter> to execute | . tick | <Backspace> to edit",
         }
     }
@@ -282,7 +316,11 @@ impl CommandInput {
                 '0'..='9' => {
                     let n = (ch as u8 - b'0') as i32;
                     Some(Frame {
-                        state: ParserState::Done,
+                        state: if self.classic_mode {
+                            ParserState::Done
+                        } else {
+                            ParserState::DelayOpt
+                        },
                         display: format!("{}000 feet", n),
                         plane: cur.plane,
                         command: Some(PlaneCommand::SetAltitude(n)),
@@ -311,7 +349,11 @@ impl CommandInput {
                         PlaneCommand::Descend(n)
                     };
                     Some(Frame {
-                        state: ParserState::Done,
+                        state: if self.classic_mode {
+                            ParserState::Done
+                        } else {
+                            ParserState::DelayOpt
+                        },
                         display: format!("{}000 feet", n),
                         plane: cur.plane,
                         command: Some(cmd),
@@ -492,6 +534,24 @@ impl CommandInput {
                     plane: cur.plane,
                     command: cur.command,
                 }),
+                't' if !self.classic_mode => Some(Frame {
+                    state: ParserState::DelayTicksFirst,
+                    display: String::new(),
+                    plane: cur.plane,
+                    command: cur.command,
+                }),
+                '1'..='9' if !self.classic_mode => {
+                    let ticks = (ch as u8 - b'0') as u32;
+                    let updated_cmd = cur
+                        .command
+                        .map(|cmd| attach_delay(cmd, DelayTrigger::after_ticks(ticks)));
+                    Some(Frame {
+                        state: ParserState::DelayTicks { ticks, digits: 1 },
+                        display: String::new(),
+                        plane: cur.plane,
+                        command: updated_cmd,
+                    })
+                }
                 _ => None,
             },
             ParserState::DelayNum { kind } => match ch {
@@ -539,6 +599,43 @@ impl CommandInput {
                 }),
                 _ => None,
             },
+            ParserState::DelayTicksFirst => match ch {
+                '1'..='9' => {
+                    let ticks = (ch as u8 - b'0') as u32;
+                    let updated_cmd = cur
+                        .command
+                        .map(|cmd| attach_delay(cmd, DelayTrigger::after_ticks(ticks)));
+                    Some(Frame {
+                        state: ParserState::DelayTicks { ticks, digits: 1 },
+                        display: String::new(),
+                        plane: cur.plane,
+                        command: updated_cmd,
+                    })
+                }
+                _ => None,
+            },
+            ParserState::DelayTicks { ticks, digits } => match ch {
+                '0'..='9' if digits < MAX_DELAY_TICK_DIGITS => {
+                    let next_ticks = ticks * 10 + (ch as u8 - b'0') as u32;
+                    if next_ticks > MAX_DELAY_TICKS {
+                        None
+                    } else {
+                        let updated_cmd = cur
+                            .command
+                            .map(|cmd| attach_delay(cmd, DelayTrigger::after_ticks(next_ticks)));
+                        Some(Frame {
+                            state: ParserState::DelayTicks {
+                                ticks: next_ticks,
+                                digits: digits + 1,
+                            },
+                            display: String::new(),
+                            plane: cur.plane,
+                            command: updated_cmd,
+                        })
+                    }
+                }
+                _ => None,
+            },
             ParserState::Done => None,
         };
 
@@ -569,6 +666,7 @@ impl CommandInput {
                 | ParserState::TurnRelDir { .. }
                 | ParserState::DelayOpt
                 | ParserState::DelayOffset
+                | ParserState::DelayTicks { .. }
                 | ParserState::Done
         );
 
@@ -601,6 +699,21 @@ impl CommandInput {
 
 fn attach_delay(cmd: PlaneCommand, trigger: DelayTrigger) -> PlaneCommand {
     match cmd {
+        PlaneCommand::SetAltitude(alt) => PlaneCommand::DelayedAltitude {
+            action: AltitudeAction::Set(alt),
+            trigger,
+        },
+        PlaneCommand::Climb(delta) => PlaneCommand::DelayedAltitude {
+            action: AltitudeAction::Climb(delta),
+            trigger,
+        },
+        PlaneCommand::Descend(delta) => PlaneCommand::DelayedAltitude {
+            action: AltitudeAction::Descend(delta),
+            trigger,
+        },
+        PlaneCommand::DelayedAltitude { action, .. } => {
+            PlaneCommand::DelayedAltitude { action, trigger }
+        }
         PlaneCommand::Circle { dir, .. } => PlaneCommand::Circle {
             dir,
             at: Some(trigger),
@@ -626,6 +739,10 @@ fn attach_delay(cmd: PlaneCommand, trigger: DelayTrigger) -> PlaneCommand {
 
 fn attach_delay_offset(cmd: PlaneCommand, offset: DelayOffset) -> PlaneCommand {
     match cmd {
+        PlaneCommand::DelayedAltitude { action, trigger } => PlaneCommand::DelayedAltitude {
+            action,
+            trigger: trigger.with_offset(offset),
+        },
         PlaneCommand::Circle { dir, at } => PlaneCommand::Circle {
             dir,
             at: at.map(|t| t.with_offset(offset)),
@@ -1040,5 +1157,216 @@ mod tests {
         assert_eq!(ci.display_text(), "a: mark");
 
         assert!(CommandInput::parse_str("a.m").is_err());
+    }
+
+    #[test]
+    fn tick_delayed_heading_and_altitude_commands_parse_display_backspace_and_help() {
+        // Direct digit syntax (`@3`, `a3`) and optional `t` prefix (`@t12`, `at12`).
+        let mut ci = CommandInput::new();
+        for ch in ['a', 't', 'd', '@'] {
+            assert!(ci.push_char(ch));
+        }
+        assert_eq!(ci.display_text(), "a: turn 90 at ");
+        assert_eq!(ci.available_help(), "a(irport) b/*(beacon) 1-9/t(icks)");
+        // Leading zero is rejected.
+        assert!(!ci.push_char('0'));
+
+        // Singular 1 tick -> multi-digit 12 ticks -> max 3 digits (125) -> 4th digit rejected.
+        assert!(ci.push_char('1'));
+        assert_eq!(ci.display_text(), "a: turn 90 after 1 tick");
+        assert_eq!(ci.available_help(), "0-9 (more ticks) <Enter>");
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnTo {
+                dir: Direction::EAST,
+                at: Some(DelayTrigger::after_ticks(1)),
+            })
+        );
+        assert!(ci.push_char('2'));
+        assert_eq!(ci.display_text(), "a: turn 90 after 12 ticks");
+        assert!(ci.push_char('5'));
+        assert_eq!(ci.display_text(), "a: turn 90 after 125 ticks");
+        assert_eq!(
+            ci.available_help(),
+            "<Enter> to execute | . tick | <Backspace> to edit"
+        );
+        assert!(!ci.push_char('0')); // 4th digit rejected.
+
+        // Backspace unwinds digit by digit back to DelayObj.
+        ci.backspace();
+        assert_eq!(ci.display_text(), "a: turn 90 after 12 ticks");
+        ci.backspace();
+        assert_eq!(ci.display_text(), "a: turn 90 after 1 tick");
+        ci.backspace();
+        assert_eq!(ci.display_text(), "a: turn 90 at ");
+
+        // Optional 't' prefix (`@t...`): incomplete without digit, rejects leading '0'.
+        assert!(ci.push_char('t'));
+        assert_eq!(ci.display_text(), "a: turn 90 after ");
+        assert_eq!(ci.available_help(), "1-9 (ticks)");
+        assert!(!ci.push_char('0'));
+        assert!(matches!(ci.submit(), SubmitOutcome::Incomplete(_)));
+        // Clear error via backspace back to DelayObj and re-enter with `t3`.
+        ci.backspace();
+        assert_eq!(ci.display_text(), "a: turn 90 at ");
+        assert!(ci.push_char('T'));
+        assert!(ci.push_char('3'));
+        assert_eq!(ci.display_text(), "a: turn 90 after 3 ticks");
+        assert_eq!(
+            ci.submit(),
+            SubmitOutcome::Command {
+                plane: 'a',
+                command: PlaneCommand::TurnTo {
+                    dir: Direction::EAST,
+                    at: Some(DelayTrigger::after_ticks(3)),
+                },
+            }
+        );
+
+        // Heading variants: circle, relative turn, turn towards, `a<n>` prefix.
+        assert_eq!(
+            CommandInput::parse_str("ac@2").unwrap(),
+            (
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Right,
+                    at: Some(DelayTrigger::after_ticks(2)),
+                }
+            )
+        );
+        assert_eq!(
+            CommandInput::parse_str("acl@t4").unwrap(),
+            (
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Left,
+                    at: Some(DelayTrigger::after_ticks(4)),
+                }
+            )
+        );
+        assert_eq!(
+            CommandInput::parse_str("atla5").unwrap(),
+            (
+                'a',
+                PlaneCommand::TurnRelative {
+                    clockwise: false,
+                    steps: 1,
+                    at: Some(DelayTrigger::after_ticks(5)),
+                }
+            )
+        );
+        assert_eq!(
+            CommandInput::parse_str("attb0@10").unwrap(),
+            (
+                'a',
+                PlaneCommand::TurnTowards {
+                    target: NavTarget::Beacon(0),
+                    at: Some(DelayTrigger::after_ticks(10)),
+                }
+            )
+        );
+
+        // Altitude commands: immediate, tick-delayed, and beacon/airport-delayed with +/-1 offsets.
+        ci.clear();
+        for ch in ['a', 'a', '0'] {
+            assert!(ci.push_char(ch));
+        }
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet");
+        assert_eq!(ci.pending_command(), Some(&PlaneCommand::SetAltitude(0)));
+        assert!(ci.push_char('@'));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet at ");
+        assert!(ci.push_char('3'));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet after 3 ticks");
+        assert_eq!(
+            ci.submit(),
+            SubmitOutcome::Command {
+                plane: 'a',
+                command: PlaneCommand::DelayedAltitude {
+                    action: AltitudeAction::Set(0),
+                    trigger: DelayTrigger::after_ticks(3),
+                },
+            }
+        );
+
+        // Altitude delayed at beacon with before/after offset and backspace unwinding.
+        ci.clear();
+        for ch in ['a', 'a', '0', '@', 'b', '1', 'b'] {
+            assert!(ci.push_char(ch));
+        }
+        assert_eq!(
+            ci.display_text(),
+            "a: altitude 0000 feet 1 before beacon #1"
+        );
+        assert_eq!(
+            ci.submit(),
+            SubmitOutcome::Command {
+                plane: 'a',
+                command: PlaneCommand::DelayedAltitude {
+                    action: AltitudeAction::Set(0),
+                    trigger: DelayTrigger::before(DelayLocation::Beacon(1)),
+                },
+            }
+        );
+        ci.backspace();
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet at beacon #1");
+        assert!(ci.push_char('a'));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet 1 after beacon #1");
+
+        // Relative climb/descend delayed by ticks and at airport.
+        assert_eq!(
+            CommandInput::parse_str("aac2@t7").unwrap(),
+            (
+                'a',
+                PlaneCommand::DelayedAltitude {
+                    action: AltitudeAction::Climb(2),
+                    trigger: DelayTrigger::after_ticks(7),
+                }
+            )
+        );
+        assert_eq!(
+            CommandInput::parse_str("aad3@a0a").unwrap(),
+            (
+                'a',
+                PlaneCommand::DelayedAltitude {
+                    action: AltitudeAction::Descend(3),
+                    trigger: DelayTrigger::after(DelayLocation::Airport(0)),
+                }
+            )
+        );
+
+        // Classic mode rejects tick delays on heading commands and all delays on altitude commands.
+        let mut classic = CommandInput::new().with_classic_mode(true);
+        for ch in ['a', 't', 'd', '@'] {
+            assert!(classic.push_char(ch));
+        }
+        assert!(!classic.push_char('3'));
+        assert!(!classic.push_char('t'));
+
+        classic.clear();
+        for ch in ['a', 'a', '5'] {
+            assert!(classic.push_char(ch));
+        }
+        assert!(!classic.push_char('@'));
+        assert!(!classic.push_char('a'));
+        assert_eq!(
+            classic.submit(),
+            SubmitOutcome::Command {
+                plane: 'a',
+                command: PlaneCommand::SetAltitude(5),
+            }
+        );
+
+        classic.clear();
+        for ch in ['a', 'a', 'd', '2'] {
+            assert!(classic.push_char(ch));
+        }
+        assert!(!classic.push_char('@'));
+        assert_eq!(
+            classic.submit(),
+            SubmitOutcome::Command {
+                plane: 'a',
+                command: PlaneCommand::Descend(2),
+            }
+        );
     }
 }

@@ -18,8 +18,8 @@ use crate::engine::{
 };
 use crate::map::{AirspaceMap, MAX_OBJECTS};
 use crate::types::{
-    CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger, Destination, Direction,
-    HeadingCommand, NavTarget, PlaneStatus,
+    CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger, DelayedAltitude, DelayedCommand,
+    Destination, Direction, HeadingCommand, NavTarget, PlaneStatus,
 };
 
 /// RAII terminal guard guaranteeing raw mode, mouse capture, and alternate screen are always restored.
@@ -157,6 +157,8 @@ struct PreviewRay {
     stop_at: Option<Coord>,
     /// When `true`, draw the `stop_at` cell as part of the ray before stopping (used for `delta = 5` holding turn-in).
     stop_inclusive: bool,
+    /// Optional maximum number of movement steps to trace along this ray (used for tick-delayed pre-segments).
+    max_steps: Option<usize>,
     /// Optional movement steps until touchdown (altitude 0), inclusive.
     /// When set, the ray stops after `touchdown_steps` cells and marks that final cell with `"><"`.
     touchdown_steps: Option<usize>,
@@ -171,6 +173,8 @@ struct PreviewCircle {
     pre_steps: u8,
     /// Whether to mark `origin` itself as an orbit cell (`o `) when starting on an empty orbit corner.
     draw_origin: bool,
+    /// Optional maximum number of movement steps to trace along this circle (used for tick-delayed pre-segments).
+    max_steps: Option<usize>,
     /// Optional movement steps until touchdown (altitude 0), inclusive.
     touchdown_steps: Option<usize>,
 }
@@ -179,8 +183,8 @@ struct PreviewCircle {
 struct CommandPreview {
     /// Existing flight-plan rays rendered in `Magenta` (current/planned heading, approach leg, delayed turn).
     existing_rays: Vec<PreviewRay>,
-    /// Existing holding-pattern orbit rendered in `Magenta` (active or queued delayed circle).
-    existing_circle: Option<PreviewCircle>,
+    /// Existing holding-pattern orbits rendered in `Magenta` (active or queued delayed circle).
+    existing_circles: Vec<PreviewCircle>,
     /// Existing flight-plan targets rendered in bold `Magenta` (destination and existing delayed beacon/airport).
     existing_targets: Vec<NavTarget>,
     /// Newly typed turn ray rendered in bright `Red`.
@@ -227,26 +231,153 @@ const fn chebyshev_dist(a: Coord, b: Coord) -> usize {
     }
 }
 
-fn effective_touchdown_steps(plane: &Plane, pending: Option<&PlaneCommand>) -> Option<usize> {
+fn effective_touchdown_steps(
+    state: &GameState,
+    plane: &Plane,
+    pending: Option<&PlaneCommand>,
+) -> Option<usize> {
     if plane.on_ground || plane.altitude <= 0 {
         return None;
     }
-    let effective_target = match pending {
-        Some(&PlaneCommand::SetAltitude(alt)) if (0..=MAX_ALTITUDE).contains(&alt) => alt,
+    let mut sim = plane.clone();
+    match pending {
+        Some(&PlaneCommand::SetAltitude(alt)) if (0..=MAX_ALTITUDE).contains(&alt) => {
+            sim.target_altitude = alt;
+            sim.delayed_altitude = None;
+        }
         Some(&PlaneCommand::Climb(delta))
             if delta >= 0 && plane.altitude + delta <= MAX_ALTITUDE =>
         {
-            plane.altitude + delta
+            sim.target_altitude = plane.altitude + delta;
+            sim.delayed_altitude = None;
         }
         Some(&PlaneCommand::Descend(delta)) if delta >= 0 && plane.altitude - delta >= 0 => {
-            plane.altitude - delta
+            sim.target_altitude = plane.altitude - delta;
+            sim.delayed_altitude = None;
         }
-        _ => plane.target_altitude,
-    };
-    if effective_target == 0 {
-        Some(plane.altitude as usize)
-    } else {
-        None
+        Some(&PlaneCommand::DelayedAltitude { action, trigger }) => {
+            sim.delayed_altitude = Some(DelayedAltitude { trigger, action });
+        }
+        Some(cmd) => {
+            // Reflect pending heading commands so an existing location-based delayed altitude
+            // accurately reflects whether the previewed turn reaches its trigger.
+            let apply_heading =
+                |sim: &mut Plane, action: HeadingCommand, at: Option<DelayTrigger>| match at {
+                    Some(trigger @ DelayTrigger::Location { .. }) => {
+                        sim.heading_cmd = HeadingCommand::Maintain;
+                        sim.delayed = Some(DelayedCommand { trigger, action });
+                    }
+                    Some(trigger @ DelayTrigger::AfterTicks(_)) => {
+                        sim.delayed = Some(DelayedCommand { trigger, action });
+                    }
+                    None => {
+                        sim.delayed = None;
+                        sim.heading_cmd = action;
+                    }
+                };
+            match *cmd {
+                PlaneCommand::TurnTo { dir, at } => {
+                    apply_heading(&mut sim, HeadingCommand::TurnTo(dir), at);
+                }
+                PlaneCommand::Circle { dir, at } => {
+                    apply_heading(&mut sim, HeadingCommand::Circle(dir), at);
+                }
+                PlaneCommand::TurnRelative {
+                    clockwise,
+                    steps,
+                    at,
+                } => {
+                    let base_dir = match at {
+                        Some(DelayTrigger::AfterTicks(ticks)) if ticks > 0 => {
+                            let mut b = plane.clone();
+                            b.delayed = None;
+                            state.project_plane_after_ticks(&b, ticks).0.dir
+                        }
+                        _ => plane.planned_heading(),
+                    };
+                    let dir = if clockwise {
+                        base_dir.turn_cw(steps)
+                    } else {
+                        base_dir.turn_ccw(steps)
+                    };
+                    apply_heading(&mut sim, HeadingCommand::TurnTo(dir), at);
+                }
+                PlaneCommand::TurnTowards { target, at } => {
+                    if let Ok(target_pos) = state.resolve_nav_target(target) {
+                        let origin_pos = match at {
+                            Some(DelayTrigger::Location { location, offset }) => state
+                                .resolve_nav_target(location.to_nav_target())
+                                .ok()
+                                .map(|a| offset.apply(a, plane.dir)),
+                            Some(DelayTrigger::AfterTicks(ticks)) if ticks > 0 => {
+                                let mut b = plane.clone();
+                                b.delayed = None;
+                                Some(state.project_plane_after_ticks(&b, ticks).0.pos)
+                            }
+                            _ => Some(plane.pos),
+                        };
+                        if let Some(dir) =
+                            origin_pos.and_then(|from| Direction::towards(from, target_pos))
+                        {
+                            apply_heading(&mut sim, HeadingCommand::TurnTo(dir), at);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None => {}
+    }
+    state.simulate_touchdown_steps(&sim)
+}
+
+fn push_existing_pre_segment(
+    plane: &Plane,
+    moves: usize,
+    touchdown_steps: Option<usize>,
+    preview: &mut CommandPreview,
+) {
+    if moves == 0 {
+        return;
+    }
+    match plane.heading_cmd {
+        HeadingCommand::Circle(circle_dir) => {
+            preview.existing_circles.push(PreviewCircle {
+                origin: plane.pos,
+                entry_dir: plane.dir,
+                circle_dir,
+                pre_steps: 0,
+                draw_origin: false,
+                max_steps: Some(moves),
+                touchdown_steps,
+            });
+        }
+        HeadingCommand::EnterCircle {
+            dir,
+            steps,
+            circle_dir,
+        } => {
+            preview.existing_circles.push(PreviewCircle {
+                origin: plane.pos,
+                entry_dir: dir,
+                circle_dir,
+                pre_steps: steps,
+                draw_origin: false,
+                max_steps: Some(moves),
+                touchdown_steps,
+            });
+        }
+        HeadingCommand::Maintain | HeadingCommand::TurnTo(_) => {
+            preview.existing_rays.push(PreviewRay {
+                origin: plane.pos,
+                entry_dir: plane.dir,
+                dir: plane.planned_heading(),
+                stop_at: None,
+                stop_inclusive: false,
+                max_steps: Some(moves),
+                touchdown_steps,
+            });
+        }
     }
 }
 
@@ -274,7 +405,7 @@ fn command_preview(
     }
 
     let pending_cmd = input.pending_command();
-    let touchdown_steps = effective_touchdown_steps(plane, pending_cmd);
+    let touchdown_steps = effective_touchdown_steps(state, plane, pending_cmd);
 
     let populate_existing = |preview: &mut CommandPreview| {
         if plane.on_ground {
@@ -284,120 +415,196 @@ fn command_preview(
                 dir: plane.dir,
                 stop_at: None,
                 stop_inclusive: false,
+                max_steps: None,
                 touchdown_steps: None,
             });
             return;
         }
-        if let Some(delayed) = plane.delayed {
-            let nav = delayed.location.to_nav_target();
-            if let Ok(anchor_pos) = state.resolve_nav_target(nav) {
-                preview.existing_targets.push(nav);
-                if let (
-                    DelayLocation::Airport(idx),
-                    DelayOffset::At,
-                    HeadingCommand::Circle(circle_dir),
-                ) = (delayed.location, delayed.offset, delayed.action)
+        if let Some(da) = plane.delayed_altitude {
+            if let Some(nav) = da.trigger.to_nav_target() {
+                if state.resolve_nav_target(nav).is_ok() && !preview.existing_targets.contains(&nav)
                 {
-                    if let Some(entry) = state.airport_circle_entry(idx, plane.dir, circle_dir) {
-                        let remaining_steps =
-                            if plane.dir.is_in_flight_path(plane.pos, entry.trigger_pos) {
-                                preview.existing_rays.push(PreviewRay {
-                                    origin: plane.pos,
-                                    entry_dir: plane.dir,
-                                    dir: plane.dir,
-                                    stop_at: Some(entry.trigger_pos),
-                                    stop_inclusive: entry.entry_steps > 1,
-                                    touchdown_steps,
-                                });
-                                let dist = chebyshev_dist(plane.pos, entry.trigger_pos);
-                                touchdown_steps.map(|s| s.saturating_sub(dist))
-                            } else {
-                                touchdown_steps
-                            };
-                        if remaining_steps != Some(0) {
-                            preview.existing_circle = Some(PreviewCircle {
-                                origin: entry.trigger_pos,
-                                entry_dir: entry.entry_dir,
-                                circle_dir,
-                                pre_steps: entry.entry_steps,
-                                draw_origin: entry.entry_steps == 1
-                                    && entry.trigger_pos != anchor_pos,
-                                touchdown_steps: remaining_steps,
+                    preview.existing_targets.push(nav);
+                }
+            }
+        }
+        if let Some(delayed) = plane.delayed {
+            match delayed.trigger {
+                DelayTrigger::Location { location, offset } => {
+                    let nav = location.to_nav_target();
+                    if let Ok(anchor_pos) = state.resolve_nav_target(nav) {
+                        if !preview.existing_targets.contains(&nav) {
+                            preview.existing_targets.push(nav);
+                        }
+                        if let (
+                            DelayLocation::Airport(idx),
+                            DelayOffset::At,
+                            HeadingCommand::Circle(circle_dir),
+                        ) = (location, offset, delayed.action)
+                        {
+                            if let Some(entry) =
+                                state.airport_circle_entry(idx, plane.dir, circle_dir)
+                            {
+                                let remaining_steps =
+                                    if plane.dir.is_in_flight_path(plane.pos, entry.trigger_pos) {
+                                        preview.existing_rays.push(PreviewRay {
+                                            origin: plane.pos,
+                                            entry_dir: plane.dir,
+                                            dir: plane.dir,
+                                            stop_at: Some(entry.trigger_pos),
+                                            stop_inclusive: entry.entry_steps > 1,
+                                            max_steps: None,
+                                            touchdown_steps,
+                                        });
+                                        let dist = chebyshev_dist(plane.pos, entry.trigger_pos);
+                                        touchdown_steps.map(|s| s.saturating_sub(dist))
+                                    } else {
+                                        touchdown_steps
+                                    };
+                                if remaining_steps != Some(0) {
+                                    preview.existing_circles.push(PreviewCircle {
+                                        origin: entry.trigger_pos,
+                                        entry_dir: entry.entry_dir,
+                                        circle_dir,
+                                        pre_steps: entry.entry_steps,
+                                        draw_origin: entry.entry_steps == 1
+                                            && entry.trigger_pos != anchor_pos,
+                                        max_steps: None,
+                                        touchdown_steps: remaining_steps,
+                                    });
+                                }
+                                return;
+                            }
+                        }
+                        let trigger_pos = offset.apply(anchor_pos, plane.dir);
+                        let is_circle = matches!(
+                            delayed.action,
+                            HeadingCommand::Circle(_) | HeadingCommand::EnterCircle { .. }
+                        );
+                        let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, trigger_pos)
+                        {
+                            preview.existing_rays.push(PreviewRay {
+                                origin: plane.pos,
+                                entry_dir: plane.dir,
+                                dir: plane.dir,
+                                stop_at: Some(trigger_pos),
+                                stop_inclusive: offset != DelayOffset::At && !is_circle,
+                                max_steps: None,
+                                touchdown_steps,
                             });
+                            let dist = chebyshev_dist(plane.pos, trigger_pos);
+                            touchdown_steps.map(|s| s.saturating_sub(dist))
+                        } else {
+                            touchdown_steps
+                        };
+                        if remaining_steps != Some(0) && state.map.is_inside_strict(trigger_pos) {
+                            let draw_origin = offset != DelayOffset::At && trigger_pos != plane.pos;
+                            match delayed.action {
+                                HeadingCommand::TurnTo(dir) => {
+                                    preview.existing_rays.push(PreviewRay {
+                                        origin: trigger_pos,
+                                        entry_dir: plane.dir,
+                                        dir,
+                                        stop_at: None,
+                                        stop_inclusive: false,
+                                        max_steps: None,
+                                        touchdown_steps: remaining_steps,
+                                    });
+                                }
+                                HeadingCommand::Circle(circle_dir) => {
+                                    preview.existing_circles.push(PreviewCircle {
+                                        origin: trigger_pos,
+                                        entry_dir: plane.dir,
+                                        circle_dir,
+                                        pre_steps: 0,
+                                        draw_origin,
+                                        max_steps: None,
+                                        touchdown_steps: remaining_steps,
+                                    });
+                                }
+                                HeadingCommand::EnterCircle {
+                                    dir,
+                                    steps,
+                                    circle_dir,
+                                } => {
+                                    preview.existing_circles.push(PreviewCircle {
+                                        origin: trigger_pos,
+                                        entry_dir: dir,
+                                        circle_dir,
+                                        pre_steps: steps,
+                                        draw_origin,
+                                        max_steps: None,
+                                        touchdown_steps: remaining_steps,
+                                    });
+                                }
+                                HeadingCommand::Maintain => {}
+                            }
                         }
                         return;
                     }
                 }
-                let trigger_pos = delayed.offset.apply(anchor_pos, plane.dir);
-                let is_circle = matches!(
-                    delayed.action,
-                    HeadingCommand::Circle(_) | HeadingCommand::EnterCircle { .. }
-                );
-                let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, trigger_pos) {
-                    preview.existing_rays.push(PreviewRay {
-                        origin: plane.pos,
-                        entry_dir: plane.dir,
-                        dir: plane.dir,
-                        stop_at: Some(trigger_pos),
-                        stop_inclusive: delayed.offset != DelayOffset::At && !is_circle,
-                        touchdown_steps,
-                    });
-                    let dist = chebyshev_dist(plane.pos, trigger_pos);
-                    touchdown_steps.map(|s| s.saturating_sub(dist))
-                } else {
-                    touchdown_steps
-                };
-                if remaining_steps != Some(0) && state.map.is_inside_strict(trigger_pos) {
-                    let draw_origin = delayed.offset != DelayOffset::At && trigger_pos != plane.pos;
-                    match delayed.action {
-                        HeadingCommand::TurnTo(dir) => {
-                            preview.existing_rays.push(PreviewRay {
-                                origin: trigger_pos,
-                                entry_dir: plane.dir,
+                DelayTrigger::AfterTicks(ticks) => {
+                    let mut base = plane.clone();
+                    base.delayed = None;
+                    let (projected, moves) = state.project_plane_after_ticks(&base, ticks);
+                    push_existing_pre_segment(plane, moves, touchdown_steps, preview);
+                    let remaining_steps = touchdown_steps.map(|s| s.saturating_sub(moves));
+                    if remaining_steps != Some(0) && state.map.is_inside_strict(projected.pos) {
+                        let draw_origin = moves > 0 && projected.pos != plane.pos;
+                        match delayed.action {
+                            HeadingCommand::TurnTo(dir) => {
+                                preview.existing_rays.push(PreviewRay {
+                                    origin: projected.pos,
+                                    entry_dir: projected.dir,
+                                    dir,
+                                    stop_at: None,
+                                    stop_inclusive: false,
+                                    max_steps: None,
+                                    touchdown_steps: remaining_steps,
+                                });
+                            }
+                            HeadingCommand::Circle(circle_dir) => {
+                                preview.existing_circles.push(PreviewCircle {
+                                    origin: projected.pos,
+                                    entry_dir: projected.dir,
+                                    circle_dir,
+                                    pre_steps: 0,
+                                    draw_origin,
+                                    max_steps: None,
+                                    touchdown_steps: remaining_steps,
+                                });
+                            }
+                            HeadingCommand::EnterCircle {
                                 dir,
-                                stop_at: None,
-                                stop_inclusive: false,
-                                touchdown_steps: remaining_steps,
-                            });
-                        }
-                        HeadingCommand::Circle(circle_dir) => {
-                            preview.existing_circle = Some(PreviewCircle {
-                                origin: trigger_pos,
-                                entry_dir: plane.dir,
+                                steps,
                                 circle_dir,
-                                pre_steps: 0,
-                                draw_origin,
-                                touchdown_steps: remaining_steps,
-                            });
+                            } => {
+                                preview.existing_circles.push(PreviewCircle {
+                                    origin: projected.pos,
+                                    entry_dir: dir,
+                                    circle_dir,
+                                    pre_steps: steps,
+                                    draw_origin,
+                                    max_steps: None,
+                                    touchdown_steps: remaining_steps,
+                                });
+                            }
+                            HeadingCommand::Maintain => {}
                         }
-                        HeadingCommand::EnterCircle {
-                            dir,
-                            steps,
-                            circle_dir,
-                        } => {
-                            preview.existing_circle = Some(PreviewCircle {
-                                origin: trigger_pos,
-                                entry_dir: dir,
-                                circle_dir,
-                                pre_steps: steps,
-                                draw_origin,
-                                touchdown_steps: remaining_steps,
-                            });
-                        }
-                        HeadingCommand::Maintain => {}
                     }
+                    return;
                 }
-                return;
             }
         }
         match plane.heading_cmd {
             HeadingCommand::Circle(circle_dir) => {
-                preview.existing_circle = Some(PreviewCircle {
+                preview.existing_circles.push(PreviewCircle {
                     origin: plane.pos,
                     entry_dir: plane.dir,
                     circle_dir,
                     pre_steps: 0,
                     draw_origin: false,
+                    max_steps: None,
                     touchdown_steps,
                 });
             }
@@ -406,12 +613,13 @@ fn command_preview(
                 steps,
                 circle_dir,
             } => {
-                preview.existing_circle = Some(PreviewCircle {
+                preview.existing_circles.push(PreviewCircle {
                     origin: plane.pos,
                     entry_dir: dir,
                     circle_dir,
                     pre_steps: steps,
                     draw_origin: false,
+                    max_steps: None,
                     touchdown_steps,
                 });
             }
@@ -422,6 +630,7 @@ fn command_preview(
                     dir: plane.planned_heading(),
                     stop_at: None,
                     stop_inclusive: false,
+                    max_steps: None,
                     touchdown_steps,
                 });
             }
@@ -438,23 +647,26 @@ fn command_preview(
         return preview;
     };
 
+    // Resolve delay origin for pending heading commands:
+    // returns (trigger_pos, entry_dir_at_trigger, remaining_touchdown_steps, draw_circle_origin).
     let resolve_delay_origin = |at: Option<DelayTrigger>,
                                 stop_inclusive_on_offset: bool,
                                 preview: &mut CommandPreview|
-     -> Option<(Coord, Option<usize>, bool)> {
+     -> Option<(Coord, Direction, Option<usize>, bool)> {
         match at {
-            Some(trig) => {
-                let nav = trig.to_nav_target();
+            Some(DelayTrigger::Location { location, offset }) => {
+                let nav = location.to_nav_target();
                 let anchor_pos = state.resolve_nav_target(nav).ok()?;
                 preview.active_delay_target = Some(nav);
-                let trigger_pos = trig.trigger_pos(anchor_pos, plane.dir);
+                let trigger_pos = offset.apply(anchor_pos, plane.dir);
                 let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, trigger_pos) {
                     preview.existing_rays.push(PreviewRay {
                         origin: plane.pos,
                         entry_dir: plane.dir,
                         dir: plane.dir,
                         stop_at: Some(trigger_pos),
-                        stop_inclusive: stop_inclusive_on_offset && trig.offset != DelayOffset::At,
+                        stop_inclusive: stop_inclusive_on_offset && offset != DelayOffset::At,
+                        max_steps: None,
                         touchdown_steps,
                     });
                     let dist = chebyshev_dist(plane.pos, trigger_pos);
@@ -465,24 +677,41 @@ fn command_preview(
                 if !state.map.is_inside_strict(trigger_pos) {
                     return None;
                 }
-                let draw_origin = trig.offset != DelayOffset::At && trigger_pos != plane.pos;
-                Some((trigger_pos, remaining_steps, draw_origin))
+                let draw_origin = offset != DelayOffset::At && trigger_pos != plane.pos;
+                Some((trigger_pos, plane.dir, remaining_steps, draw_origin))
             }
-            None => Some((plane.pos, touchdown_steps, false)),
+            Some(DelayTrigger::AfterTicks(ticks)) => {
+                if ticks == 0 {
+                    return None;
+                }
+                let mut base = plane.clone();
+                base.delayed = None;
+                let (projected, moves) = state.project_plane_after_ticks(&base, ticks);
+                push_existing_pre_segment(plane, moves, touchdown_steps, preview);
+                let remaining_steps = touchdown_steps.map(|s| s.saturating_sub(moves));
+                if !state.map.is_inside_strict(projected.pos) {
+                    return None;
+                }
+                let draw_origin = moves > 0 && projected.pos != plane.pos;
+                Some((projected.pos, projected.dir, remaining_steps, draw_origin))
+            }
+            None => Some((plane.pos, plane.dir, touchdown_steps, false)),
         }
     };
 
     match *cmd {
         PlaneCommand::TurnTo { dir, at } => {
-            if let Some((origin, remaining_steps, _)) = resolve_delay_origin(at, true, &mut preview)
+            if let Some((origin, entry_dir, remaining_steps, _)) =
+                resolve_delay_origin(at, true, &mut preview)
             {
                 if remaining_steps != Some(0) {
                     preview.active_ray = Some(PreviewRay {
                         origin,
-                        entry_dir: plane.dir,
+                        entry_dir,
                         dir,
                         stop_at: None,
                         stop_inclusive: false,
+                        max_steps: None,
                         touchdown_steps: remaining_steps,
                     });
                 }
@@ -493,10 +722,14 @@ fn command_preview(
             steps,
             at,
         } => {
-            if let Some((origin, remaining_steps, _)) = resolve_delay_origin(at, true, &mut preview)
+            if let Some((origin, entry_dir, remaining_steps, _)) =
+                resolve_delay_origin(at, true, &mut preview)
             {
                 if remaining_steps != Some(0) {
-                    let base = plane.planned_heading();
+                    let base = match at {
+                        Some(DelayTrigger::AfterTicks(_)) => entry_dir,
+                        _ => plane.planned_heading(),
+                    };
                     let dir = if clockwise {
                         base.turn_cw(steps)
                     } else {
@@ -504,10 +737,11 @@ fn command_preview(
                     };
                     preview.active_ray = Some(PreviewRay {
                         origin,
-                        entry_dir: plane.dir,
+                        entry_dir,
                         dir,
                         stop_at: None,
                         stop_inclusive: false,
+                        max_steps: None,
                         touchdown_steps: remaining_steps,
                     });
                 }
@@ -517,15 +751,16 @@ fn command_preview(
             let origin = resolve_delay_origin(at, true, &mut preview);
             if let Ok(target_pos) = state.resolve_nav_target(target) {
                 preview.active_target = Some(target);
-                if let Some((from, remaining_steps, _)) = origin {
+                if let Some((from, entry_dir, remaining_steps, _)) = origin {
                     if remaining_steps != Some(0) {
                         if let Some(dir) = Direction::towards(from, target_pos) {
                             preview.active_ray = Some(PreviewRay {
                                 origin: from,
-                                entry_dir: plane.dir,
+                                entry_dir,
                                 dir,
                                 stop_at: None,
                                 stop_inclusive: false,
+                                max_steps: None,
                                 touchdown_steps: remaining_steps,
                             });
                         }
@@ -536,7 +771,7 @@ fn command_preview(
         PlaneCommand::Circle {
             dir,
             at:
-                Some(DelayTrigger {
+                Some(DelayTrigger::Location {
                     location: DelayLocation::Airport(idx),
                     offset: DelayOffset::At,
                 }),
@@ -553,6 +788,7 @@ fn command_preview(
                         dir: plane.dir,
                         stop_at: Some(entry.trigger_pos),
                         stop_inclusive: entry.entry_steps > 1,
+                        max_steps: None,
                         touchdown_steps,
                     });
                     let dist = chebyshev_dist(plane.pos, entry.trigger_pos);
@@ -567,26 +803,36 @@ fn command_preview(
                         circle_dir: dir,
                         pre_steps: entry.entry_steps,
                         draw_origin: entry.entry_steps == 1 && entry.trigger_pos != airport_pos,
+                        max_steps: None,
                         touchdown_steps: remaining_steps,
                     });
                 }
             }
         }
         PlaneCommand::Circle { dir, at } => {
-            if let Some((origin, remaining_steps, draw_origin)) =
+            if let Some((origin, entry_dir, remaining_steps, draw_origin)) =
                 resolve_delay_origin(at, false, &mut preview)
             {
                 if remaining_steps != Some(0) {
                     preview.active_circle = Some(PreviewCircle {
                         origin,
-                        entry_dir: plane.dir,
+                        entry_dir,
                         circle_dir: dir,
                         pre_steps: 0,
                         draw_origin,
+                        max_steps: None,
                         touchdown_steps: remaining_steps,
                     });
                 }
             }
+        }
+        PlaneCommand::DelayedAltitude { trigger, .. } => {
+            if let Some(nav) = trigger.to_nav_target() {
+                if state.resolve_nav_target(nav).is_ok() {
+                    preview.active_delay_target = Some(nav);
+                }
+            }
+            populate_existing(&mut preview);
         }
         PlaneCommand::SetAltitude(_)
         | PlaneCommand::Climb(_)
@@ -616,7 +862,7 @@ fn draw_preview_ray(
     ray: PreviewRay,
     line_style: CellStyle,
 ) {
-    if ray.touchdown_steps == Some(0) {
+    if ray.touchdown_steps == Some(0) || ray.max_steps == Some(0) {
         return;
     }
     let mut cur = ray.origin;
@@ -640,7 +886,7 @@ fn draw_preview_ray(
         }
         let (ch0, ch1) = dir_line_chars(cur_dir);
         grid[y][x] = RadarCell::new(ch0, ch1, line_style);
-        if ray.stop_at == Some(cur) {
+        if ray.stop_at == Some(cur) || ray.max_steps == Some(step) {
             break;
         }
         step += 1;
@@ -653,7 +899,10 @@ fn draw_preview_circle(
     circle: PreviewCircle,
     line_style: CellStyle,
 ) {
-    if circle.touchdown_steps == Some(0) || !map.is_inside_strict(circle.origin) {
+    if circle.touchdown_steps == Some(0)
+        || circle.max_steps == Some(0)
+        || !map.is_inside_strict(circle.origin)
+    {
         return;
     }
     if circle.draw_origin {
@@ -664,7 +913,12 @@ fn draw_preview_circle(
     let mut cur = circle.origin;
     let mut dir = circle.entry_dir;
     let pre = circle.pre_steps as usize;
-    let total_steps = circle.touchdown_steps.unwrap_or(pre + 3);
+    let total_steps = match (circle.touchdown_steps, circle.max_steps) {
+        (Some(t), Some(m)) => t.min(m),
+        (Some(t), None) => t,
+        (None, Some(m)) => m,
+        (None, None) => pre + 3,
+    };
     for step in 1..=total_steps {
         if step > pre {
             dir = match circle.circle_dir {
@@ -754,7 +1008,7 @@ fn build_radar_cells(
     for &ray in &preview.existing_rays {
         draw_preview_ray(&mut grid, map, ray, CellStyle::ExistingLine);
     }
-    if let Some(circle) = preview.existing_circle {
+    for &circle in &preview.existing_circles {
         draw_preview_circle(&mut grid, map, circle, CellStyle::ExistingLine);
     }
     if let Some(ray) = preview.active_ray {
@@ -1721,6 +1975,8 @@ fn draw_screen_with_size<W: Write>(
             };
             let take_off_note = if p.target_altitude > 0 {
                 format!("-> {}000ft", p.target_altitude)
+            } else if let Some(da) = p.delayed_altitude {
+                format!("{} @ {}", da.action.short_label(), da.trigger)
             } else {
                 origin_tag
             };
@@ -1951,6 +2207,7 @@ mod tests {
             dir: Direction::EAST,
             heading_cmd: HeadingCommand::Maintain,
             delayed: None,
+            delayed_altitude: None,
             altitude,
             target_altitude: altitude,
             fuel,
@@ -2144,9 +2401,8 @@ mod tests {
             Destination::Exit(4),
             false,
         );
-        d.delayed = Some(crate::types::DelayedCommand {
-            location: DelayLocation::Beacon(0), // (12, 7) on default map
-            offset: DelayOffset::At,
+        d.delayed = Some(DelayedCommand {
+            trigger: DelayTrigger::at(DelayLocation::Beacon(0)), // (12, 7) on default map
             action: HeadingCommand::TurnTo(Direction::SOUTH),
         });
         state.airborne.push(d);
@@ -3826,8 +4082,7 @@ mod tests {
             false,
         );
         plane_b.delayed = Some(DelayedCommand {
-            location: DelayLocation::Beacon(0),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Beacon(0)),
             action: HeadingCommand::TurnTo(Direction::NORTH_EAST),
         });
         // Plane 'c' at (4, 7) currently circling, destination Airport 0 (3, 6).
@@ -3869,8 +4124,7 @@ mod tests {
             false,
         );
         plane_e.delayed = Some(DelayedCommand {
-            location: DelayLocation::Beacon(0),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Beacon(0)),
             action: HeadingCommand::Circle(CircleDir::Left),
         });
         // Plane 'f' at (1, 6) heading EAST with delayed turn SOUTH at Airport 0 (3, 6).
@@ -3886,8 +4140,7 @@ mod tests {
             false,
         );
         plane_f.delayed = Some(DelayedCommand {
-            location: DelayLocation::Airport(0),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Airport(0)),
             action: HeadingCommand::TurnTo(Direction::SOUTH),
         });
 
@@ -3965,15 +4218,16 @@ mod tests {
         assert_eq!(prev_e.existing_rays.len(), 1);
         assert_eq!(prev_e.existing_rays[0].stop_at, Some(Coord::new(6, 4)));
         assert_eq!(
-            prev_e.existing_circle,
-            Some(PreviewCircle {
+            prev_e.existing_circles,
+            vec![PreviewCircle {
                 origin: Coord::new(6, 4),
                 entry_dir: Direction::EAST,
                 circle_dir: CircleDir::Left,
                 pre_steps: 0,
                 draw_origin: false,
+                max_steps: None,
                 touchdown_steps: None,
-            })
+            }]
         );
         assert!(prev_e.existing_targets.contains(&NavTarget::Beacon(0)));
         let grid_e = build_radar_cells(&state, Some('e'), &prev_e);
@@ -3995,15 +4249,16 @@ mod tests {
         let prev_c = command_preview(&state, &input, cursor, false, opts_on);
         assert!(prev_c.existing_rays.is_empty());
         assert_eq!(
-            prev_c.existing_circle,
-            Some(PreviewCircle {
+            prev_c.existing_circles,
+            vec![PreviewCircle {
                 origin: Coord::new(4, 7),
                 entry_dir: Direction::EAST,
                 circle_dir: CircleDir::Right,
                 pre_steps: 0,
                 draw_origin: false,
+                max_steps: None,
                 touchdown_steps: None,
-            })
+            }]
         );
         let grid_c = build_radar_cells(&state, Some('c'), &prev_c);
         assert_eq!(grid_c[6][3].style, CellStyle::ExistingTarget);
@@ -4204,6 +4459,7 @@ mod tests {
                 circle_dir: CircleDir::Left,
                 pre_steps: 1,
                 draw_origin: false,
+                max_steps: None,
                 touchdown_steps: None,
             })
         );
@@ -4235,6 +4491,7 @@ mod tests {
                 circle_dir: CircleDir::Right,
                 pre_steps: 0,
                 draw_origin: false,
+                max_steps: None,
                 touchdown_steps: None,
             })
         );
@@ -4383,6 +4640,7 @@ mod tests {
                 circle_dir: CircleDir::Right,
                 pre_steps: 0,
                 draw_origin: false,
+                max_steps: None,
                 touchdown_steps: None,
             })
         );
@@ -4824,8 +5082,7 @@ mod tests {
 
         // Existing delayed 180° turn in Magenta.
         bcn_state.airborne[0].delayed = Some(DelayedCommand {
-            location: DelayLocation::Beacon(0),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Beacon(0)),
             action: HeadingCommand::TurnTo(Direction::WEST),
         });
         input.clear();
@@ -5165,8 +5422,7 @@ mod tests {
         );
         p.target_altitude = 0;
         p.delayed = Some(DelayedCommand {
-            location: DelayLocation::Beacon(0),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Beacon(0)),
             action: HeadingCommand::TurnTo(Direction::NORTH),
         });
         state.airborne.push(p);
@@ -5256,8 +5512,7 @@ mod tests {
         state.airborne[0].pos = Coord::new(6, 4);
         state.airborne[0].altitude = 1;
         state.airborne[0].delayed = Some(DelayedCommand {
-            location: DelayLocation::Beacon(0),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Beacon(0)),
             action: HeadingCommand::TurnTo(Direction::NORTH),
         });
         input.clear();
@@ -5443,8 +5698,7 @@ mod tests {
             p.dir = approach;
             p.target_altitude = 0;
             p.delayed = Some(DelayedCommand {
-                location: DelayLocation::Airport(0),
-                offset: DelayOffset::At,
+                trigger: DelayTrigger::at(DelayLocation::Airport(0)),
                 action: HeadingCommand::Circle(circle_dir),
             });
             state.airborne.push(p);
@@ -6153,8 +6407,7 @@ airport: (6 7 w);
 
         // 6. Existing queued delayed before/after commands render in magenta.
         state.airborne[0].delayed = Some(DelayedCommand {
-            location: DelayLocation::Beacon(0),
-            offset: DelayOffset::Before,
+            trigger: DelayTrigger::before(DelayLocation::Beacon(0)),
             action: HeadingCommand::TurnTo(Direction::NORTH),
         });
         input.clear();
@@ -6170,8 +6423,7 @@ airport: (6 7 w);
         state.airborne[0].altitude = 6; // 2 steps to (5,4) + 4 circle steps back to (5,4)
         state.airborne[0].target_altitude = 0;
         state.airborne[0].delayed = Some(DelayedCommand {
-            location: DelayLocation::Beacon(0),
-            offset: DelayOffset::Before,
+            trigger: DelayTrigger::before(DelayLocation::Beacon(0)),
             action: HeadingCommand::Circle(CircleDir::Right),
         });
         let prev_circ_td = command_preview(&state, &input, cursor, false, opts_on);
@@ -6221,6 +6473,187 @@ airport: (6 7 w);
         assert_eq!(
             state.find_plane('a').unwrap().info_command_string(),
             "0 @ b0-1"
+        );
+    }
+
+    #[test]
+    fn command_preview_and_ui_handle_tick_and_altitude_delays() {
+        let map_src = "\
+            update = 5; newplane = 10; width = 14; height = 10;\n\
+            exit: (0 4 d) (13 4 a) (6 0 x) (6 9 w);\n\
+            beacon: (7 4);\n\
+            airport: (10 4 d);\n";
+        let map = parse_map("tick_ui_preview", map_src).unwrap();
+        let cursor = BeaconCursor::new(&map);
+        let opts_on = UiOptions {
+            highlight_commands: true,
+        };
+
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(4, 4),
+            3,
+            40,
+            Destination::Airport(0),
+            Destination::Airport(0),
+            false,
+        ));
+        let mut ground_plane = make_plane(
+            1,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(10, 4),
+            0,
+            40,
+            Destination::Airport(0),
+            Destination::Exit(1),
+            true,
+        );
+        ground_plane.origin = Destination::Airport(0);
+        state.ground.push(ground_plane);
+
+        // 1. Live `-H` touchdown preview on `aa0@3` lights up Airport 0 (10,4) in Touchdown style!
+        //    (4,4) alt 3 heading East: 3 moves at alt 3 -> (7,4), then 3 moves descending -> (10,4) Airport 0!
+        let mut input = CommandInput::new();
+        for ch in ['a', 'a', '0', '@', '3'] {
+            assert!(input.push_char(ch));
+        }
+        let prev_alt_tick = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_alt_tick = build_radar_cells(&state, Some('a'), &prev_alt_tick);
+        assert_eq!(grid_alt_tick[4][10].chars, ['>', '0']);
+        assert_eq!(grid_alt_tick[4][10].style, CellStyle::Touchdown);
+        assert_eq!(grid_alt_tick[4][11].style, CellStyle::EmptyDot);
+
+        // Changing to `aa0@4` slides the touchdown marker 1 space right to (11,4) `><`.
+        input.backspace();
+        assert!(input.push_char('4'));
+        let prev_alt_4 = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_alt_4 = build_radar_cells(&state, Some('a'), &prev_alt_4);
+        assert_eq!(grid_alt_4[4][11].chars, ['>', '<']);
+        assert_eq!(grid_alt_4[4][11].style, CellStyle::Touchdown);
+
+        // 2. Live `-H` preview on beacon-delayed altitude `aa0@b0`:
+        //    highlights Beacon 0 (7,4) in bright Red AND Airport 0 (10,4) in Touchdown style!
+        input.clear();
+        for ch in ['a', 'a', '0', '@', 'b', '0'] {
+            assert!(input.push_char(ch));
+        }
+        let prev_alt_bcn = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(prev_alt_bcn.active_delay_target, Some(NavTarget::Beacon(0)));
+        let grid_alt_bcn = build_radar_cells(&state, Some('a'), &prev_alt_bcn);
+        assert_eq!(grid_alt_bcn[4][7].style, CellStyle::PreviewTarget);
+        assert_eq!(grid_alt_bcn[4][10].style, CellStyle::Touchdown);
+
+        // 3. Pending tick-delayed turn `atw@2` draws 2-step Magenta approach to (6,4) and Red NORTH ray from (6,4).
+        input.clear();
+        for ch in ['a', 't', 'w', '@', '2'] {
+            assert!(input.push_char(ch));
+        }
+        let prev_turn_2 = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_turn_2 = build_radar_cells(&state, Some('a'), &prev_turn_2);
+        assert_eq!(grid_turn_2[4][5].style, CellStyle::ExistingLine);
+        assert_eq!(grid_turn_2[4][6].style, CellStyle::ExistingLine);
+        assert_eq!(grid_turn_2[3][6].chars, ['|', ' ']);
+        assert_eq!(grid_turn_2[3][6].style, CellStyle::PreviewLine);
+        assert_eq!(grid_turn_2[4][7].style, CellStyle::Beacon); // Ray does not continue East past (6,4)
+
+        // 4. Existing queued tick-delayed turn renders in Magenta; existing circling + tick-delayed exit renders both.
+        state.airborne[0].heading_cmd = HeadingCommand::Circle(CircleDir::Right);
+        state.airborne[0].delayed = Some(DelayedCommand {
+            trigger: DelayTrigger::after_ticks(2),
+            action: HeadingCommand::TurnTo(Direction::NORTH),
+        });
+        input.clear();
+        assert!(input.push_char('a'));
+        let prev_circ_exit = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(prev_circ_exit.existing_circles.len(), 1);
+        assert_eq!(prev_circ_exit.existing_circles[0].max_steps, Some(2));
+        assert_eq!(prev_circ_exit.existing_rays.len(), 1);
+        assert_eq!(prev_circ_exit.existing_rays[0].origin, Coord::new(3, 5));
+        assert_eq!(prev_circ_exit.existing_rays[0].dir, Direction::NORTH);
+
+        // 5. Prop plane parity in `-H`: at even clock 0, `atw@1` takes 0 moves during tick 1 -> red ray starts at (4,4).
+        state.airborne[0].kind = PlaneKind::Prop;
+        state.airborne[0].heading_cmd = HeadingCommand::Maintain;
+        state.airborne[0].delayed = None;
+        input.clear();
+        for ch in ['a', 't', 'w', '@', '1'] {
+            assert!(input.push_char(ch));
+        }
+        let prev_prop_even = command_preview(&state, &input, cursor, false, opts_on);
+        assert!(prev_prop_even.existing_rays.is_empty());
+        assert_eq!(prev_prop_even.active_ray.unwrap().origin, Coord::new(4, 4));
+        // At odd clock 1, `atw@1` moves 1 step on even tick 2 -> red ray starts at (5,4).
+        state.clock = 1;
+        let prev_prop_odd = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(prev_prop_odd.existing_rays.len(), 1);
+        assert_eq!(prev_prop_odd.active_ray.unwrap().origin, Coord::new(5, 4));
+
+        // 6. Ground delayed takeoff renders `a7 @ 3t` in info pane, and `-i` status bar reports auto-ignored.
+        state.clock = 0;
+        state.airborne[0].kind = PlaneKind::Jet;
+        state.auto_ignore = true;
+        state
+            .apply_command('b', CommandInput::parse_str("ba7@3").unwrap().1)
+            .unwrap();
+        let mut rendered = Vec::new();
+        draw_screen_with_size(
+            &mut rendered,
+            80,
+            24,
+            &state,
+            &CommandInput::new(),
+            cursor,
+            false,
+            "Ready",
+            Duration::from_secs(5),
+            Instant::now(),
+            opts_on,
+        )
+        .unwrap();
+        let rendered_str = String::from_utf8(rendered).unwrap();
+        assert!(rendered_str.contains("b0 E1: a7 @ 3t"));
+
+        // Submit `aa0@3` interactively -> status bar reports `Sent (auto-ignored): a: altitude 0000 feet after 3 ticks`.
+        input.clear();
+        let mut cursor_mut = cursor;
+        let mut confirm_quit = false;
+        let mut last_status = String::new();
+        let mut last_tick = Instant::now();
+        let mut ff = None;
+        let mut sink = Vec::new();
+        for ch in ['a', 'a', '0', '@', '3'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor_mut,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut ff,
+                &mut sink,
+            )
+            .unwrap();
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor_mut,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(
+            last_status,
+            "Sent (auto-ignored): a: altitude 0000 feet after 3 ticks"
         );
     }
 }

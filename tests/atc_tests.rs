@@ -271,6 +271,7 @@ fn make_plane(
         dir,
         heading_cmd: HeadingCommand::Maintain,
         delayed: None,
+        delayed_altitude: None,
         altitude,
         target_altitude: altitude,
         fuel: 40,
@@ -589,8 +590,8 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
         .unwrap_err();
     assert_eq!(err.message, "Beacon is not in flight path");
     assert_eq!(
-        state.find_plane('a').unwrap().delayed.unwrap().location,
-        DelayLocation::Beacon(0)
+        state.find_plane('a').unwrap().delayed.unwrap().trigger,
+        DelayTrigger::at(DelayLocation::Beacon(0))
     );
 
     // Already standing on beacon 0 is rejected (strictly ahead required).
@@ -1553,26 +1554,22 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
         p.heading_cmd = HeadingCommand::Circle(CircleDir::Right);
         assert_eq!(p.info_command_string(), "Circle");
         p.delayed = Some(DelayedCommand {
-            location: DelayLocation::Beacon(1),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Beacon(1)),
             action: HeadingCommand::Circle(CircleDir::Left),
         });
         assert_eq!(p.info_command_string(), "Circle L @ b1");
         p.delayed = Some(DelayedCommand {
-            location: DelayLocation::Beacon(1),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Beacon(1)),
             action: HeadingCommand::Circle(CircleDir::Right),
         });
         assert_eq!(p.info_command_string(), "Circle @ b1");
         p.delayed = Some(DelayedCommand {
-            location: DelayLocation::Beacon(1),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Beacon(1)),
             action: HeadingCommand::Maintain,
         });
         assert_eq!(p.info_command_string(), " @ b1");
         p.delayed = Some(DelayedCommand {
-            location: DelayLocation::Airport(0),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Airport(0)),
             action: HeadingCommand::Circle(CircleDir::Right),
         });
         assert_eq!(p.info_command_string(), "Circle @ a0");
@@ -4042,6 +4039,7 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
         dir: Direction::EAST,
         heading_cmd: HeadingCommand::Maintain,
         delayed: None,
+        delayed_altitude: None,
         altitude: 7,
         target_altitude: 7,
         fuel: LOW_FUEL_THRESHOLD, // Already low on fuel before fast-forward begins.
@@ -4057,6 +4055,7 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
         dir: Direction::EAST,
         heading_cmd: HeadingCommand::Maintain,
         delayed: None,
+        delayed_altitude: None,
         altitude: 7,
         target_altitude: 7,
         fuel: LOW_FUEL_THRESHOLD + 2, // Hits LOW_FUEL_THRESHOLD after 2 ticks.
@@ -4085,6 +4084,7 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
         dir: Direction::EAST,
         heading_cmd: HeadingCommand::Maintain,
         delayed: None,
+        delayed_altitude: None,
         altitude: 7,
         target_altitude: 7,
         fuel: 40,
@@ -4100,10 +4100,10 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
         dir: Direction::EAST,
         heading_cmd: HeadingCommand::Maintain,
         delayed: Some(atc_rs::types::DelayedCommand {
-            location: DelayLocation::Beacon(1),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Beacon(1)),
             action: HeadingCommand::TurnTo(Direction::NORTH),
         }),
+        delayed_altitude: None,
         altitude: 5,
         target_altitude: 5,
         fuel: 40,
@@ -4119,10 +4119,10 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
         dir: Direction::EAST,
         heading_cmd: HeadingCommand::Maintain,
         delayed: Some(atc_rs::types::DelayedCommand {
-            location: DelayLocation::Beacon(0),
-            offset: DelayOffset::At,
+            trigger: DelayTrigger::at(DelayLocation::Beacon(0)),
             action: HeadingCommand::TurnTo(Direction::SOUTH),
         }),
+        delayed_altitude: None,
         altitude: 7,
         target_altitude: 7,
         fuel: 40,
@@ -4170,6 +4170,7 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
             dir,
             heading_cmd: HeadingCommand::Maintain,
             delayed: None,
+            delayed_altitude: None,
             altitude: 7,
             target_altitude: 7,
             fuel: 40,
@@ -4218,6 +4219,7 @@ airport: (6 8 w);
         dir,
         heading_cmd: HeadingCommand::Maintain,
         delayed: None,
+        delayed_altitude: None,
         altitude: alt,
         target_altitude: alt,
         fuel: 40,
@@ -4503,4 +4505,639 @@ airport: (6 8 w);
     assert_eq!(stop, FastForwardStop::Marked('a'));
     assert_eq!(auto.find_plane('a').unwrap().pos, Coord::new(5, 4));
     assert_eq!(auto.find_plane('a').unwrap().status, PlaneStatus::Marked);
+}
+
+#[test]
+fn tick_delayed_heading_altitude_and_takeoff_execute_validate_and_integrate() {
+    use atc_rs::types::AltitudeAction;
+
+    // Custom 16x12 map:
+    // - Exit 0 at (0, 5) E, Exit 1 at (15, 5) W, Exit 2 at (6, 0) S, Exit 3 at (6, 11) N
+    // - Beacon 0 at (6, 5)
+    // - Airport 0 at (10, 5) facing EAST (approach from west along y=5)
+    let map_src = "\
+update = 5;
+newplane = 10;
+width = 16;
+height = 12;
+exit: (0 5 d) (15 5 a) (6 0 x) (6 11 w);
+beacon: (6 5);
+airport: (10 5 d);
+";
+    let map = parse_map("tick_delay_test", map_src).unwrap();
+
+    // 1. Jet tick-delayed turn (`n = 1` and `n = 3`) matches waiting `n` ticks and typing immediately.
+    let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        9,
+        Destination::Exit(2),
+        false,
+    ));
+    let (pl, cmd) = CommandInput::parse_str("atw@3").unwrap();
+    state.apply_command(pl, cmd).unwrap();
+    assert_eq!(
+        state.find_plane('a').unwrap().info_command_string(),
+        "0 @ 3t"
+    );
+
+    // Tick 1: flies East to (4,5); countdown 3 -> 2.
+    state.step();
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(4, 5));
+    assert_eq!(state.find_plane('a').unwrap().dir, Direction::EAST);
+    assert_eq!(
+        state.find_plane('a').unwrap().info_command_string(),
+        "0 @ 2t"
+    );
+
+    // Tick 2: flies East to (5,5); countdown 2 -> 1.
+    state.step();
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(5, 5));
+    assert_eq!(
+        state.find_plane('a').unwrap().info_command_string(),
+        "0 @ 1t"
+    );
+
+    // Tick 3: flies East to (6,5); countdown 1 -> 0 -> activates TurnTo(NORTH) for tick 4.
+    state.step();
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(6, 5));
+    assert_eq!(state.find_plane('a').unwrap().dir, Direction::EAST);
+    assert_eq!(state.find_plane('a').unwrap().delayed, None);
+    assert_eq!(
+        state.find_plane('a').unwrap().heading_cmd,
+        HeadingCommand::TurnTo(Direction::NORTH)
+    );
+    assert_eq!(state.find_plane('a').unwrap().info_command_string(), "0");
+
+    // Tick 4: turns NORTH and steps to (6,4), then safely exits through Exit 2 (6,0).
+    state.step();
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(6, 4));
+    assert_eq!(state.find_plane('a').unwrap().dir, Direction::NORTH);
+    for _ in 0..4 {
+        state.step();
+    }
+    assert_eq!(state.safe_planes, 1);
+    assert!(!state.is_over());
+
+    // 2. Prop plane clock-tick parity: even start clock vs odd start clock.
+    // Even clock (0) + `n = 1`: tick 1 is odd (prop idle, countdown hits 0); tick 2 is even (prop turns!).
+    let mut prop_even = GameState::new_empty(map.clone(), Rng::from_seed(2));
+    prop_even.airborne.push(make_plane(
+        0,
+        PlaneKind::Prop,
+        Coord::new(6, 5),
+        Direction::EAST,
+        9,
+        Destination::Exit(2),
+        false,
+    ));
+    prop_even
+        .apply_command('a', CommandInput::parse_str("atw@1").unwrap().1)
+        .unwrap();
+    prop_even.step(); // clock = 1 (odd): idle, delay fires at end of tick 1.
+    assert_eq!(prop_even.find_plane('a').unwrap().pos, Coord::new(6, 5));
+    assert_eq!(
+        prop_even.find_plane('a').unwrap().heading_cmd,
+        HeadingCommand::TurnTo(Direction::NORTH)
+    );
+    prop_even.step(); // clock = 2 (even): turns NORTH to (6, 4).
+    assert_eq!(prop_even.find_plane('a').unwrap().pos, Coord::new(6, 4));
+    assert_eq!(prop_even.find_plane('a').unwrap().dir, Direction::NORTH);
+
+    // Odd clock (1) + `n = 1`: tick 2 is even (prop moves straight East first, delay fires at end of tick 2);
+    // tick 3 is odd (idle); tick 4 is even (prop turns NORTH from (6,5) to (6,4)).
+    let mut prop_odd = GameState::new_empty(map.clone(), Rng::from_seed(2));
+    prop_odd.clock = 1;
+    prop_odd.airborne.push(make_plane(
+        0,
+        PlaneKind::Prop,
+        Coord::new(5, 5),
+        Direction::EAST,
+        9,
+        Destination::Exit(2),
+        false,
+    ));
+    prop_odd
+        .apply_command('a', CommandInput::parse_str("atw@1").unwrap().1)
+        .unwrap();
+    prop_odd.step(); // clock = 2 (even): moves East to (6,5), delay fires.
+    assert_eq!(prop_odd.find_plane('a').unwrap().pos, Coord::new(6, 5));
+    assert_eq!(prop_odd.find_plane('a').unwrap().dir, Direction::EAST);
+    assert_eq!(prop_odd.find_plane('a').unwrap().delayed, None);
+    prop_odd.step(); // clock = 3 (odd): idle.
+    assert_eq!(prop_odd.find_plane('a').unwrap().pos, Coord::new(6, 5));
+    prop_odd.step(); // clock = 4 (even): turns NORTH to (6,4).
+    assert_eq!(prop_odd.find_plane('a').unwrap().pos, Coord::new(6, 4));
+    assert_eq!(prop_odd.find_plane('a').unwrap().dir, Direction::NORTH);
+
+    // 3. Circling plane keeps circling during the tick countdown, then exits on new heading;
+    //    TurnRelative and TurnTowards resolve against projected heading/position after `n` ticks.
+    let mut circ = GameState::new_empty(map.clone(), Rng::from_seed(3));
+    let mut p = make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(6, 5),
+        Direction::EAST,
+        7,
+        Destination::Exit(1),
+        false,
+    );
+    p.heading_cmd = HeadingCommand::Circle(CircleDir::Right);
+    circ.airborne.push(p);
+    // After 2 ticks of CW circle from (6,5) facing E:
+    // tick 1: turns S -> (6,6); tick 2: turns W -> (5,6). Heading after 2 ticks is WEST!
+    // TurnRelative right 90° (`tR@2`) from WEST -> NORTH!
+    circ.apply_command('a', CommandInput::parse_str("atR@2").unwrap().1)
+        .unwrap();
+    assert_eq!(
+        circ.find_plane('a').unwrap().heading_cmd,
+        HeadingCommand::Circle(CircleDir::Right)
+    );
+    assert_eq!(
+        circ.find_plane('a').unwrap().delayed.unwrap().action,
+        HeadingCommand::TurnTo(Direction::NORTH)
+    );
+    circ.step(); // (6,6) facing S
+    assert_eq!(circ.find_plane('a').unwrap().pos, Coord::new(6, 6));
+    assert_eq!(circ.find_plane('a').unwrap().dir, Direction::SOUTH);
+    circ.step(); // (5,6) facing W; delay fires -> TurnTo(NORTH)
+    assert_eq!(circ.find_plane('a').unwrap().pos, Coord::new(5, 6));
+    assert_eq!(circ.find_plane('a').unwrap().dir, Direction::WEST);
+    assert_eq!(
+        circ.find_plane('a').unwrap().heading_cmd,
+        HeadingCommand::TurnTo(Direction::NORTH)
+    );
+    circ.step(); // Turns NORTH to (5,5)
+    assert_eq!(circ.find_plane('a').unwrap().pos, Coord::new(5, 5));
+    assert_eq!(circ.find_plane('a').unwrap().dir, Direction::NORTH);
+
+    // TurnTowards resolved at projected position after `n` ticks:
+    // Plane at (3,5) heading E; after 3 ticks it is at (6,5); turning towards Exit 2 (6,0) resolves to NORTH.
+    let mut tt = GameState::new_empty(map.clone(), Rng::from_seed(4));
+    tt.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        9,
+        Destination::Exit(2),
+        false,
+    ));
+    tt.apply_command('a', CommandInput::parse_str("atte2@3").unwrap().1)
+        .unwrap();
+    assert_eq!(
+        tt.find_plane('a').unwrap().delayed.unwrap().action,
+        HeadingCommand::TurnTo(Direction::NORTH)
+    );
+    // TurnTowards where projected position equals target (beacon 0 at (6,5) after 3 ticks) errors cleanly.
+    let err = tt
+        .apply_command('a', CommandInput::parse_str("attb0@3").unwrap().1)
+        .unwrap_err();
+    assert_eq!(err.message, "Plane is already at the target location");
+
+    // 4. Coexistence of delayed heading + delayed altitude, info_command_string, and independent clearing.
+    let mut coex = GameState::new_empty(map.clone(), Rng::from_seed(5));
+    coex.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(4, 5),
+        Direction::EAST,
+        3,
+        Destination::Airport(0),
+        false,
+    ));
+    // Delay descent to 0 by 3 ticks: (4,5)->(5,5)->(6,5)->(7,5) at alt 3, then descends 2@(8,5), 1@(9,5), 0@(10,5) Airport 0!
+    coex.apply_command('a', CommandInput::parse_str("aa0@3").unwrap().1)
+        .unwrap();
+    coex.apply_command('a', CommandInput::parse_str("atd@b0").unwrap().1)
+        .unwrap();
+    assert_eq!(
+        coex.find_plane('a').unwrap().info_command_string(),
+        "90 @ b0, a0 @ 3t"
+    );
+    // Immediate heading clears delayed heading ONLY (keeps delayed altitude).
+    coex.apply_command('a', CommandInput::parse_str("atd").unwrap().1)
+        .unwrap();
+    assert!(coex.find_plane('a').unwrap().delayed.is_none());
+    assert!(coex.find_plane('a').unwrap().delayed_altitude.is_some());
+    assert_eq!(
+        coex.find_plane('a').unwrap().info_command_string(),
+        "90, a0 @ 3t"
+    );
+    // Step 6 ticks -> safe landing at Airport 0 (10, 5)!
+    for _ in 0..6 {
+        coex.step();
+    }
+    assert_eq!(coex.safe_planes, 1);
+    assert!(!coex.is_over());
+
+    // Immediate altitude clears delayed altitude ONLY (keeps delayed heading).
+    let mut coex2 = GameState::new_empty(map.clone(), Rng::from_seed(5));
+    coex2.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        5,
+        Destination::Exit(2),
+        false,
+    ));
+    coex2
+        .apply_command('a', CommandInput::parse_str("atw@3").unwrap().1)
+        .unwrap();
+    coex2
+        .apply_command('a', CommandInput::parse_str("aac2@2").unwrap().1)
+        .unwrap();
+    assert_eq!(
+        coex2.find_plane('a').unwrap().info_command_string(),
+        "0 @ 3t, a+2 @ 2t"
+    );
+    coex2
+        .apply_command('a', PlaneCommand::SetAltitude(9))
+        .unwrap();
+    assert!(coex2.find_plane('a').unwrap().delayed_altitude.is_none());
+    assert!(coex2.find_plane('a').unwrap().delayed.is_some());
+    assert_eq!(
+        coex2.find_plane('a').unwrap().info_command_string(),
+        "0 @ 3t"
+    );
+
+    // Relative delayed Climb / Descend bounds validation against projected altitude.
+    let mut bounds = GameState::new_empty(map.clone(), Rng::from_seed(6));
+    bounds.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        7,
+        Destination::Exit(1),
+        false,
+    ));
+    assert!(bounds
+        .apply_command('a', CommandInput::parse_str("aac3@2").unwrap().1)
+        .is_err());
+    assert!(bounds
+        .apply_command('a', CommandInput::parse_str("aad8@2").unwrap().1)
+        .is_err());
+    // If currently climbing to 9 (reaches 9 in 2 ticks), climbing +1 at 2 ticks is rejected, descending -2 is allowed!
+    bounds
+        .apply_command('a', PlaneCommand::SetAltitude(9))
+        .unwrap();
+    assert!(bounds
+        .apply_command('a', CommandInput::parse_str("aac1@2").unwrap().1)
+        .is_err());
+    bounds
+        .apply_command('a', CommandInput::parse_str("aad2@2").unwrap().1)
+        .unwrap();
+    bounds.step(); // alt 8
+    bounds.step(); // alt 9; delayed Descend(2) fires -> target_altitude = 7
+    assert_eq!(bounds.find_plane('a').unwrap().altitude, 9);
+    assert_eq!(bounds.find_plane('a').unwrap().target_altitude, 7);
+    bounds.step(); // alt 8
+    assert_eq!(bounds.find_plane('a').unwrap().altitude, 8);
+
+    // 5. Ground plane delayed takeoff (Jet & Prop), cancellation, and rejections.
+    let mut ground = GameState::new_empty(map.clone(), Rng::from_seed(7));
+    let mut g_jet = make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(10, 5),
+        Direction::EAST,
+        0,
+        Destination::Exit(1),
+        true,
+    );
+    g_jet.origin = Destination::Airport(0);
+    ground.ground.push(g_jet);
+
+    // Reject ground beacon-delayed altitude, descend, turn, and 0-tick delay.
+    assert_eq!(
+        ground
+            .apply_command('a', CommandInput::parse_str("aa7@b0").unwrap().1)
+            .unwrap_err()
+            .message,
+        "Delayed beacon/airport commands are not supported on the ground"
+    );
+    assert!(ground
+        .apply_command('a', CommandInput::parse_str("aad1@2").unwrap().1)
+        .is_err());
+    assert!(ground
+        .apply_command('a', CommandInput::parse_str("atd@2").unwrap().1)
+        .is_err());
+    assert!(ground
+        .apply_command(
+            'a',
+            PlaneCommand::DelayedAltitude {
+                action: AltitudeAction::Set(7),
+                trigger: DelayTrigger::AfterTicks(0),
+            },
+        )
+        .is_err());
+
+    // Queue delayed takeoff `aa7@2`: stays on ground ticks 1 and 2, activates target_altitude=7 at end of tick 2, launches tick 3!
+    ground
+        .apply_command('a', CommandInput::parse_str("aa7@2").unwrap().1)
+        .unwrap();
+    assert_eq!(ground.ground[0].target_altitude, 0);
+    assert!(ground.ground[0].delayed_altitude.is_some());
+    ground.step(); // clock 1: still on ground, 1t left
+    assert_eq!(ground.ground.len(), 1);
+    assert_eq!(ground.airborne.len(), 0);
+    assert_eq!(
+        ground.ground[0].delayed_altitude.unwrap().trigger,
+        DelayTrigger::AfterTicks(1)
+    );
+    ground.step(); // clock 2: still on ground during step 1, then activates target_altitude=7 at end of tick 2!
+    assert_eq!(ground.ground.len(), 1);
+    assert_eq!(ground.ground[0].target_altitude, 7);
+    assert!(ground.ground[0].delayed_altitude.is_none());
+    ground.step(); // clock 3: launches and climbs to alt 1 at (11,5)!
+    assert_eq!(ground.ground.len(), 0);
+    assert_eq!(ground.airborne.len(), 1);
+    assert_eq!(ground.airborne[0].altitude, 1);
+    assert_eq!(ground.airborne[0].pos, Coord::new(11, 5));
+
+    // Cancelling delayed takeoff with `a0`.
+    let mut g_cancel = GameState::new_empty(map.clone(), Rng::from_seed(7));
+    let mut g2 = make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(10, 5),
+        Direction::EAST,
+        0,
+        Destination::Exit(1),
+        true,
+    );
+    g2.origin = Destination::Airport(0);
+    g_cancel.ground.push(g2);
+    g_cancel
+        .apply_command('a', CommandInput::parse_str("aac5@3").unwrap().1)
+        .unwrap();
+    g_cancel
+        .apply_command('a', PlaneCommand::SetAltitude(0))
+        .unwrap();
+    assert!(g_cancel.ground[0].delayed_altitude.is_none());
+    assert_eq!(g_cancel.ground[0].target_altitude, 0);
+
+    // 6. Classic mode rejects all tick-delayed and delayed-altitude commands.
+    let mut classic = GameState::new_empty(map.clone(), Rng::from_seed(8)).with_classic_mode(true);
+    classic.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        7,
+        Destination::Exit(1),
+        false,
+    ));
+    assert!(classic
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::NORTH,
+                at: Some(DelayTrigger::after_ticks(2)),
+            },
+        )
+        .is_err());
+    assert!(classic
+        .apply_command(
+            'a',
+            PlaneCommand::DelayedAltitude {
+                action: AltitudeAction::Set(9),
+                trigger: DelayTrigger::after_ticks(2),
+            },
+        )
+        .is_err());
+
+    // 7. Auto-ignore (`-i`) and fast-forward (`>`) with tick-delayed heading & altitude commands.
+    let mut auto = GameState::new_empty(map.clone(), Rng::from_seed(9)).with_auto_ignore(true);
+    // Safe tick-delayed descent to Airport 0 -> auto-ignored!
+    auto.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(4, 5),
+        Direction::EAST,
+        3,
+        Destination::Airport(0),
+        false,
+    ));
+    auto.apply_command('a', CommandInput::parse_str("aa0@3").unwrap().1)
+        .unwrap();
+    assert_eq!(auto.find_plane('a').unwrap().status, PlaneStatus::Ignored);
+
+    // Off-course tick-delayed turn -> auto-unmarked, and `>` stops on tick 3 when it activates & re-marks!
+    auto.airborne.clear();
+    auto.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        5, // Too low for Exit 2
+        Destination::Exit(2),
+        false,
+    ));
+    auto.apply_command('a', CommandInput::parse_str("atw@3").unwrap().1)
+        .unwrap();
+    assert_eq!(auto.find_plane('a').unwrap().status, PlaneStatus::Unmarked);
+    let (ff_ticks, ff_stop) = auto.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert_eq!(ff_ticks, 3);
+    assert_eq!(ff_stop, FastForwardStop::Marked('a'));
+    assert_eq!(auto.find_plane('a').unwrap().status, PlaneStatus::Marked);
+    assert_eq!(
+        auto.find_plane('a').unwrap().heading_cmd,
+        HeadingCommand::TurnTo(Direction::NORTH)
+    );
+
+    // Off-course tick-delayed altitude -> auto-unmarked, and `>` stops when it activates & re-marks!
+    auto.airborne.clear();
+    auto.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        7,
+        Destination::Exit(2),
+        false,
+    ));
+    auto.apply_command('a', CommandInput::parse_str("aa5@2").unwrap().1)
+        .unwrap();
+    assert_eq!(auto.find_plane('a').unwrap().status, PlaneStatus::Unmarked);
+    let (alt_ticks, alt_stop) = auto.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert_eq!(alt_ticks, 2);
+    assert_eq!(alt_stop, FastForwardStop::Marked('a'));
+    assert_eq!(auto.find_plane('a').unwrap().target_altitude, 5);
+}
+
+#[test]
+fn location_delayed_altitude_commands_align_landings_chain_and_validate() {
+    // Map:
+    // - Exit 0 (0,5) E, Exit 1 (15,5) W, Exit 2 (6,0) S, Exit 3 (6,11) N
+    // - Beacon 0 (7,5) — 3 cells west of Airport 0 (10,5) facing EAST
+    // - Beacon 1 (6,5) — turn point for chaining
+    // - Beacon 2 (6,8) — 3 cells south of Beacon 1, on southbound leg toward Airport 1? No, let's place Airport 1 at (6,10) facing SOUTH!
+    // - Beacon 3 (1,5) — 1 cell east of Exit 0 (for out-of-arena `after` offset test)
+    let map_src = "\
+update = 5;
+newplane = 10;
+width = 16;
+height = 12;
+exit: (0 5 d) (15 5 a) (6 0 x) (6 11 w);
+beacon: (7 5) (6 5) (6 8) (1 5);
+airport: (10 5 d) (6 10 x);
+";
+    let map = parse_map("loc_alt_test", map_src).unwrap();
+
+    // 1. `aa0@b0`: plane at (5,5) alt 3 heading EAST toward Beacon 0 (7,5) and Airport 0 (10,5).
+    //    Triggers at (7,5) BEFORE altitude step -> alt 2@(8,5), alt 1@(9,5), alt 0@(10,5) -> SAFE LANDING!
+    let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1)).with_auto_ignore(true);
+    state.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(5, 5),
+        Direction::EAST,
+        3,
+        Destination::Airport(0),
+        false,
+    ));
+    state
+        .apply_command('a', CommandInput::parse_str("aa0@b0").unwrap().1)
+        .unwrap();
+    // Auto-ignore recognizes exact landing course!
+    assert_eq!(state.find_plane('a').unwrap().status, PlaneStatus::Ignored);
+    assert_eq!(
+        state.find_plane('a').unwrap().info_command_string(),
+        "a0 @ b0"
+    );
+    for _ in 0..5 {
+        state.step();
+    }
+    assert_eq!(state.safe_planes, 1);
+    assert!(!state.is_over());
+
+    // 2. `aa0@b0b` (1 before b0 -> triggers at (6,5), 4 cells from Airport 0) aligns alt 4 landing!
+    let mut before = GameState::new_empty(map.clone(), Rng::from_seed(2)).with_auto_ignore(true);
+    before.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(4, 5),
+        Direction::EAST,
+        4,
+        Destination::Airport(0),
+        false,
+    ));
+    before
+        .apply_command('a', CommandInput::parse_str("aa0@b0b").unwrap().1)
+        .unwrap();
+    assert_eq!(before.find_plane('a').unwrap().status, PlaneStatus::Ignored);
+    assert_eq!(
+        before.find_plane('a').unwrap().info_command_string(),
+        "a0 @ b0-1"
+    );
+    for _ in 0..6 {
+        before.step();
+    }
+    assert_eq!(before.safe_planes, 1);
+    assert!(!before.is_over());
+
+    // 3. `aa0@b0a` (1 after b0 -> triggers at (8,5), 2 cells from Airport 0) aligns alt 2 landing!
+    let mut after = GameState::new_empty(map.clone(), Rng::from_seed(3));
+    after.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(7, 5), // Already on b0 -> `after` is still allowed!
+        Direction::EAST,
+        2,
+        Destination::Airport(0),
+        false,
+    ));
+    after
+        .apply_command('a', CommandInput::parse_str("aa0@b0a").unwrap().1)
+        .unwrap();
+    for _ in 0..3 {
+        after.step();
+    }
+    assert_eq!(after.safe_planes, 1);
+    assert!(!after.is_over());
+
+    // 4. Chaining after a queued delayed turn: `atx@b1` (turn South at (6,5)) + `aa0@b2` (descend to 0 at (6,8),
+    //    2 cells north of Airport 1 at (6,10) facing South) -> safe landing!
+    let mut chain = GameState::new_empty(map.clone(), Rng::from_seed(4)).with_auto_ignore(true);
+    chain.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        2,
+        Destination::Airport(1),
+        false,
+    ));
+    chain
+        .apply_command('a', CommandInput::parse_str("atx@b1").unwrap().1)
+        .unwrap();
+    assert_eq!(chain.find_plane('a').unwrap().status, PlaneStatus::Unmarked);
+    chain
+        .apply_command('a', CommandInput::parse_str("aa0@b2").unwrap().1)
+        .unwrap();
+    assert_eq!(chain.find_plane('a').unwrap().status, PlaneStatus::Ignored);
+    assert_eq!(
+        chain.find_plane('a').unwrap().info_command_string(),
+        "180 @ b1, a0 @ b2"
+    );
+    for _ in 0..8 {
+        chain.step();
+    }
+    assert_eq!(chain.safe_planes, 1);
+    assert!(!chain.is_over());
+
+    // 5. Validation errors: off-path beacon, already on beacon (`At`), out-of-arena `After`, and classic mode.
+    let mut val = GameState::new_empty(map.clone(), Rng::from_seed(5));
+    val.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(7, 5), // On Beacon 0, heading WEST toward Beacon 3 (1,5)
+        Direction::WEST,
+        5,
+        Destination::Exit(0),
+        false,
+    ));
+    // Already standing on Beacon 0 is rejected for `At`.
+    assert_eq!(
+        val.apply_command('a', CommandInput::parse_str("aa0@b0").unwrap().1)
+            .unwrap_err()
+            .message,
+        "Beacon is not in flight path"
+    );
+    // Off-path Beacon 2 (6,8) is rejected.
+    assert_eq!(
+        val.apply_command('a', CommandInput::parse_str("aa0@b2").unwrap().1)
+            .unwrap_err()
+            .message,
+        "Beacon is not in flight path"
+    );
+    // `After` Beacon 3 (1,5) heading WEST lands on border (0,5) -> outside arena!
+    assert_eq!(
+        val.apply_command('a', CommandInput::parse_str("aa0@b3a").unwrap().1)
+            .unwrap_err()
+            .message,
+        "Trigger cell after beacon is outside the arena"
+    );
+    // Off-path `After` when flying away from Beacon 0 (plane at (8,5) heading East, Beacon 0 at (7,5) behind it).
+    val.airborne[0].pos = Coord::new(8, 5);
+    val.airborne[0].dir = Direction::EAST;
+    assert_eq!(
+        val.apply_command('a', CommandInput::parse_str("aa0@b0a").unwrap().1)
+            .unwrap_err()
+            .message,
+        "Beacon is not in flight path"
+    );
+
+    // Classic mode rejects beacon-delayed altitude.
+    val.classic_mode = true;
+    val.airborne[0].pos = Coord::new(5, 5);
+    assert!(val
+        .apply_command('a', CommandInput::parse_str("aa0@b0").unwrap().1)
+        .is_err());
 }
