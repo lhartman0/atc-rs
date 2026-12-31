@@ -117,3 +117,6 @@ Always run formatting, clippy (with `-D warnings`), and the full test suite befo
 - Use default `rustfmt` formatting (no `rustfmt.toml` overrides).
 - Keep all targets free of compiler and `clippy` warnings (`--all-targets -- -D warnings`).
 - Document public types, constants, and non-obvious BSD parity behaviors with concise `///` doc comments.
+
+### Git & Pull Requests
+- Use Conventional Commits prefixes (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`, etc.) for commit messages and PR titles.

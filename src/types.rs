@@ -410,3 +410,11 @@ pub struct DelayedAltitude {
     pub trigger: DelayTrigger,
     pub action: AltitudeAction,
 }
+
+/// Grid cell and altitude transition where a delayed airborne altitude command activates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelayedAltitudeStart {
+    pub pos: Coord,
+    pub current_alt: i32,
+    pub target_alt: i32,
+}

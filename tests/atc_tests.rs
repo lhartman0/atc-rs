@@ -5141,3 +5141,173 @@ airport: (10 5 d) (6 10 x);
         .apply_command('a', CommandInput::parse_str("aa0@b0").unwrap().1)
         .is_err());
 }
+
+#[test]
+fn project_delayed_altitude_start_covers_ticks_props_locations_and_bounds() {
+    use atc_rs::types::{AltitudeAction, DelayedAltitude, DelayedAltitudeStart};
+
+    let map_src = "\
+update = 5;
+newplane = 10;
+width = 16;
+height = 12;
+exit: (0 5 d) (15 5 a) (6 0 x) (6 11 w);
+beacon: (6 5) (6 8);
+airport: (10 5 d);
+";
+    let map = parse_map("alt_start_proj", map_src).unwrap();
+    let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+    // Jet at (3,5) heading East, alt 4.
+    let jet = make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        4,
+        Destination::Airport(0),
+        false,
+    );
+    assert_eq!(
+        state.project_delayed_altitude_start(
+            &jet,
+            DelayedAltitude {
+                trigger: DelayTrigger::after_ticks(3),
+                action: AltitudeAction::Set(0),
+            }
+        ),
+        Some(DelayedAltitudeStart {
+            pos: Coord::new(6, 5),
+            current_alt: 4,
+            target_alt: 0,
+        })
+    );
+    assert_eq!(
+        state.project_delayed_altitude_start(
+            &jet,
+            DelayedAltitude {
+                trigger: DelayTrigger::after_ticks(2),
+                action: AltitudeAction::Climb(3),
+            }
+        ),
+        Some(DelayedAltitudeStart {
+            pos: Coord::new(5, 5),
+            current_alt: 4,
+            target_alt: 7,
+        })
+    );
+    // Out-of-range climb/descend, 0 ticks, and out-of-bounds tick projections return None.
+    assert_eq!(
+        state.project_delayed_altitude_start(
+            &jet,
+            DelayedAltitude {
+                trigger: DelayTrigger::after_ticks(2),
+                action: AltitudeAction::Climb(6),
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        state.project_delayed_altitude_start(
+            &jet,
+            DelayedAltitude {
+                trigger: DelayTrigger::after_ticks(0),
+                action: AltitudeAction::Set(0),
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        state.project_delayed_altitude_start(
+            &jet,
+            DelayedAltitude {
+                trigger: DelayTrigger::after_ticks(20),
+                action: AltitudeAction::Set(0),
+            }
+        ),
+        None
+    );
+
+    // Ground plane returns None.
+    let ground = make_plane(
+        1,
+        PlaneKind::Jet,
+        Coord::new(10, 5),
+        Direction::EAST,
+        0,
+        Destination::Exit(1),
+        true,
+    );
+    assert_eq!(
+        state.project_delayed_altitude_start(
+            &ground,
+            DelayedAltitude {
+                trigger: DelayTrigger::after_ticks(2),
+                action: AltitudeAction::Set(7),
+            }
+        ),
+        None
+    );
+
+    // Prop plane respects even/odd clock parity.
+    let prop = make_plane(
+        2,
+        PlaneKind::Prop,
+        Coord::new(3, 5),
+        Direction::EAST,
+        5,
+        Destination::Exit(1),
+        false,
+    );
+    state.clock = 0; // Tick 1 is odd -> prop does not move during 1 tick.
+    assert_eq!(
+        state.project_delayed_altitude_start(
+            &prop,
+            DelayedAltitude {
+                trigger: DelayTrigger::after_ticks(1),
+                action: AltitudeAction::Descend(2),
+            }
+        ),
+        Some(DelayedAltitudeStart {
+            pos: Coord::new(3, 5),
+            current_alt: 5,
+            target_alt: 3,
+        })
+    );
+    state.clock = 1; // Tick 2 is even -> prop moves 1 cell East to (4,5).
+    assert_eq!(
+        state.project_delayed_altitude_start(
+            &prop,
+            DelayedAltitude {
+                trigger: DelayTrigger::after_ticks(1),
+                action: AltitudeAction::Descend(2),
+            }
+        ),
+        Some(DelayedAltitudeStart {
+            pos: Coord::new(4, 5),
+            current_alt: 5,
+            target_alt: 3,
+        })
+    );
+
+    // Location-delayed altitude chained after a queued delayed turn (`atx@b0` -> South to Beacon 1 (6,8)).
+    let mut chained = jet.clone();
+    chained.delayed = Some(atc_rs::types::DelayedCommand {
+        trigger: DelayTrigger::at(DelayLocation::Beacon(0)),
+        action: HeadingCommand::TurnTo(Direction::SOUTH),
+    });
+    assert_eq!(
+        state.project_delayed_altitude_start(
+            &chained,
+            DelayedAltitude {
+                trigger: DelayTrigger::before(DelayLocation::Beacon(1)),
+                action: AltitudeAction::Set(0),
+            }
+        ),
+        Some(DelayedAltitudeStart {
+            pos: Coord::new(6, 7),
+            current_alt: 4,
+            target_alt: 0,
+        })
+    );
+}

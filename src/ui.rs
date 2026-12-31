@@ -18,8 +18,9 @@ use crate::engine::{
 };
 use crate::map::{AirspaceMap, MAX_OBJECTS};
 use crate::types::{
-    CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger, DelayedAltitude, DelayedCommand,
-    Destination, Direction, HeadingCommand, NavTarget, PlaneStatus,
+    CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger, DelayedAltitude,
+    DelayedAltitudeStart, DelayedCommand, Destination, Direction, HeadingCommand, NavTarget,
+    PlaneStatus,
 };
 
 /// RAII terminal guard guaranteeing raw mode, mouse capture, and alternate screen are always restored.
@@ -116,6 +117,8 @@ enum CellStyle {
     Line,
     ExistingLine,
     PreviewLine,
+    ExistingAltitudeStart,
+    PreviewAltitudeStart,
     Touchdown,
     Exit,
     Beacon,
@@ -187,6 +190,8 @@ struct CommandPreview {
     existing_circles: Vec<PreviewCircle>,
     /// Existing flight-plan targets rendered in bold `Magenta` (destination and existing delayed beacon/airport).
     existing_targets: Vec<NavTarget>,
+    /// Queued delayed altitude start marker rendered in bold reverse `Magenta`.
+    existing_altitude_start: Option<DelayedAltitudeStart>,
     /// Newly typed turn ray rendered in bright `Red`.
     active_ray: Option<PreviewRay>,
     /// Newly typed circling holding-pattern orbit rendered in bright `Red`.
@@ -195,6 +200,8 @@ struct CommandPreview {
     active_target: Option<NavTarget>,
     /// Newly typed delayed location (`@b<n>` / `@a<n>`) rendered in bold bright `Red`.
     active_delay_target: Option<NavTarget>,
+    /// Newly typed delayed altitude start marker rendered in bold reverse `Red`.
+    active_altitude_start: Option<DelayedAltitudeStart>,
 }
 
 fn highlighted_plane(
@@ -231,15 +238,15 @@ const fn chebyshev_dist(a: Coord, b: Coord) -> usize {
     }
 }
 
-fn effective_touchdown_steps(
+fn apply_pending_for_preview(
     state: &GameState,
     plane: &Plane,
     pending: Option<&PlaneCommand>,
-) -> Option<usize> {
-    if plane.on_ground || plane.altitude <= 0 {
-        return None;
-    }
+) -> Plane {
     let mut sim = plane.clone();
+    if plane.on_ground || plane.altitude <= 0 {
+        return sim;
+    }
     match pending {
         Some(&PlaneCommand::SetAltitude(alt)) if (0..=MAX_ALTITUDE).contains(&alt) => {
             sim.target_altitude = alt;
@@ -259,8 +266,8 @@ fn effective_touchdown_steps(
             sim.delayed_altitude = Some(DelayedAltitude { trigger, action });
         }
         Some(cmd) => {
-            // Reflect pending heading commands so an existing location-based delayed altitude
-            // accurately reflects whether the previewed turn reaches its trigger.
+            // Reflect pending heading commands so an existing delayed altitude accurately tracks
+            // the previewed trajectory.
             let apply_heading =
                 |sim: &mut Plane, action: HeadingCommand, at: Option<DelayTrigger>| match at {
                     Some(trigger @ DelayTrigger::Location { .. }) => {
@@ -328,7 +335,7 @@ fn effective_touchdown_steps(
         }
         None => {}
     }
-    state.simulate_touchdown_steps(&sim)
+    sim
 }
 
 fn push_existing_pre_segment(
@@ -405,7 +412,26 @@ fn command_preview(
     }
 
     let pending_cmd = input.pending_command();
-    let touchdown_steps = effective_touchdown_steps(state, plane, pending_cmd);
+    let preview_plane = apply_pending_for_preview(state, plane, pending_cmd);
+    let touchdown_steps = state.simulate_touchdown_steps(&preview_plane);
+
+    if !plane.on_ground && plane.altitude > 0 {
+        match pending_cmd {
+            Some(&PlaneCommand::DelayedAltitude { action, trigger }) => {
+                preview.active_altitude_start = state
+                    .project_delayed_altitude_start(plane, DelayedAltitude { trigger, action });
+            }
+            Some(
+                PlaneCommand::SetAltitude(_) | PlaneCommand::Climb(_) | PlaneCommand::Descend(_),
+            ) => {}
+            _ => {
+                if let Some(da) = plane.delayed_altitude {
+                    preview.existing_altitude_start =
+                        state.project_delayed_altitude_start(&preview_plane, da);
+                }
+            }
+        }
+    }
 
     let populate_existing = |preview: &mut CommandPreview| {
         if plane.on_ground {
@@ -947,6 +973,31 @@ fn draw_preview_circle(
     }
 }
 
+fn draw_altitude_start(
+    grid: &mut [Vec<RadarCell>],
+    map: &AirspaceMap,
+    marker: DelayedAltitudeStart,
+    style: CellStyle,
+) {
+    if !map.is_inside_strict(marker.pos) {
+        return;
+    }
+    let x = marker.pos.x as usize;
+    let y = marker.pos.y as usize;
+    if grid[y][x].style == CellStyle::Touchdown {
+        return;
+    }
+    let arrow = if marker.target_alt > marker.current_alt {
+        '↑'
+    } else if marker.target_alt < marker.current_alt {
+        '↓'
+    } else {
+        '→'
+    };
+    let digit = char::from_digit(marker.target_alt.clamp(0, 9) as u32, 10).unwrap_or('0');
+    grid[y][x] = RadarCell::new(arrow, digit, style);
+}
+
 /// Build the 2-column-per-cell radar buffer for the current game state.
 fn build_radar_cells(
     state: &GameState,
@@ -1018,6 +1069,15 @@ fn build_radar_cells(
         draw_preview_circle(&mut grid, map, circle, CellStyle::PreviewLine);
     }
 
+    // 2.75. Delayed altitude start markers (`↑n` / `↓n` / `→n`, drawn over rays/orbits while
+    //       preserving earlier Touchdown cells and keeping beacons/airports/planes readable).
+    if let Some(marker) = preview.existing_altitude_start {
+        draw_altitude_start(&mut grid, map, marker, CellStyle::ExistingAltitudeStart);
+    }
+    if let Some(marker) = preview.active_altitude_start {
+        draw_altitude_start(&mut grid, map, marker, CellStyle::PreviewAltitudeStart);
+    }
+
     // 3. Exits (along borders)
     for (idx, exit) in map.exits.iter().enumerate() {
         let digit = char::from_digit(idx as u32, 10).unwrap_or('?');
@@ -1048,14 +1108,20 @@ fn build_radar_cells(
         let x = beacon.pos.x as usize;
         let y = beacon.pos.y as usize;
         let nav = NavTarget::Beacon(idx);
-        let style =
-            if preview.active_target == Some(nav) || preview.active_delay_target == Some(nav) {
-                CellStyle::PreviewTarget
-            } else if preview.existing_targets.contains(&nav) {
-                CellStyle::ExistingTarget
-            } else {
-                CellStyle::Beacon
-            };
+        let style = if grid[y][x].style == CellStyle::PreviewAltitudeStart {
+            CellStyle::PreviewAltitudeStart
+        } else if grid[y][x].style == CellStyle::ExistingAltitudeStart
+            && preview.active_target != Some(nav)
+            && preview.active_delay_target != Some(nav)
+        {
+            CellStyle::ExistingAltitudeStart
+        } else if preview.active_target == Some(nav) || preview.active_delay_target == Some(nav) {
+            CellStyle::PreviewTarget
+        } else if preview.existing_targets.contains(&nav) {
+            CellStyle::ExistingTarget
+        } else {
+            CellStyle::Beacon
+        };
         grid[y][x] = RadarCell::new('*', digit, style);
     }
 
@@ -1067,6 +1133,13 @@ fn build_radar_cells(
         let nav = NavTarget::Airport(idx);
         let style = if grid[y][x].style == CellStyle::Touchdown {
             CellStyle::Touchdown
+        } else if grid[y][x].style == CellStyle::PreviewAltitudeStart {
+            CellStyle::PreviewAltitudeStart
+        } else if grid[y][x].style == CellStyle::ExistingAltitudeStart
+            && preview.active_target != Some(nav)
+            && preview.active_delay_target != Some(nav)
+        {
+            CellStyle::ExistingAltitudeStart
         } else if preview.active_target == Some(nav) || preview.active_delay_target == Some(nav) {
             CellStyle::PreviewTarget
         } else if preview.existing_targets.contains(&nav) {
@@ -1773,6 +1846,22 @@ fn draw_screen_with_size<W: Write>(
                 CellStyle::PreviewLine => {
                     queue!(out, SetForegroundColor(Color::Red))?;
                 }
+                CellStyle::ExistingAltitudeStart => {
+                    queue!(
+                        out,
+                        SetAttribute(Attribute::Reverse),
+                        SetAttribute(Attribute::Bold),
+                        SetForegroundColor(Color::Magenta)
+                    )?;
+                }
+                CellStyle::PreviewAltitudeStart => {
+                    queue!(
+                        out,
+                        SetAttribute(Attribute::Reverse),
+                        SetAttribute(Attribute::Bold),
+                        SetForegroundColor(Color::Red)
+                    )?;
+                }
                 CellStyle::Touchdown => {
                     queue!(
                         out,
@@ -1863,8 +1952,10 @@ fn draw_screen_with_size<W: Write>(
                     )?;
                 }
             }
-            let buf: [u8; 2] = [cell.chars[0] as u8, cell.chars[1] as u8];
-            let s = std::str::from_utf8(&buf).unwrap_or("  ");
+            let mut buf = [0u8; 8];
+            let l0 = cell.chars[0].encode_utf8(&mut buf).len();
+            let l1 = cell.chars[1].encode_utf8(&mut buf[l0..]).len();
+            let s = std::str::from_utf8(&buf[..l0 + l1]).unwrap_or("  ");
             queue!(out, Print(s), ResetColor)?;
         }
     }
@@ -3633,6 +3724,24 @@ mod tests {
             }
             CellStyle::PreviewLine => {
                 queue!(buf, SetForegroundColor(Color::Red)).unwrap();
+            }
+            CellStyle::ExistingAltitudeStart => {
+                queue!(
+                    buf,
+                    SetAttribute(Attribute::Reverse),
+                    SetAttribute(Attribute::Bold),
+                    SetForegroundColor(Color::Magenta)
+                )
+                .unwrap();
+            }
+            CellStyle::PreviewAltitudeStart => {
+                queue!(
+                    buf,
+                    SetAttribute(Attribute::Reverse),
+                    SetAttribute(Attribute::Bold),
+                    SetForegroundColor(Color::Red)
+                )
+                .unwrap();
             }
             CellStyle::Touchdown => {
                 queue!(
@@ -6536,7 +6645,7 @@ airport: (6 7 w);
         assert_eq!(grid_alt_4[4][11].style, CellStyle::Touchdown);
 
         // 2. Live `-H` preview on beacon-delayed altitude `aa0@b0`:
-        //    highlights Beacon 0 (7,4) in bright Red AND Airport 0 (10,4) in Touchdown style!
+        //    highlights Beacon 0 (7,4) in bold reverse Red (`PreviewAltitudeStart`) AND Airport 0 (10,4) in Touchdown style!
         input.clear();
         for ch in ['a', 'a', '0', '@', 'b', '0'] {
             assert!(input.push_char(ch));
@@ -6544,7 +6653,8 @@ airport: (6 7 w);
         let prev_alt_bcn = command_preview(&state, &input, cursor, false, opts_on);
         assert_eq!(prev_alt_bcn.active_delay_target, Some(NavTarget::Beacon(0)));
         let grid_alt_bcn = build_radar_cells(&state, Some('a'), &prev_alt_bcn);
-        assert_eq!(grid_alt_bcn[4][7].style, CellStyle::PreviewTarget);
+        assert_eq!(grid_alt_bcn[4][7].chars, ['*', '0']);
+        assert_eq!(grid_alt_bcn[4][7].style, CellStyle::PreviewAltitudeStart);
         assert_eq!(grid_alt_bcn[4][10].style, CellStyle::Touchdown);
 
         // 3. Pending tick-delayed turn `atw@2` draws 2-step Magenta approach to (6,4) and Red NORTH ray from (6,4).
@@ -6655,5 +6765,148 @@ airport: (6 7 w);
             last_status,
             "Sent (auto-ignored): a: altitude 0000 feet after 3 ticks"
         );
+    }
+
+    #[test]
+    fn command_preview_marks_delayed_altitude_start_cells_and_ansi_utf8() {
+        let map_src = "\
+            update = 5; newplane = 10; width = 14; height = 10;\n\
+            exit: (0 4 d) (13 4 a) (6 0 x) (6 9 w);\n\
+            beacon: (7 4);\n\
+            airport: (10 4 d);\n";
+        let map = parse_map("alt_start_marker", map_src).unwrap();
+        let cursor = BeaconCursor::new(&map);
+        let opts_on = UiOptions {
+            highlight_commands: true,
+        };
+
+        let mut state = GameState::new_empty(map, Rng::from_seed(1));
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(4, 4),
+            3,
+            40,
+            Destination::Airport(0),
+            Destination::Airport(0),
+            false,
+        ));
+
+        // 1. Pending tick-delayed descent (`aa0@4`): marks `(8,4)` with `↓0` in bold reverse Red
+        //    and `(11,4)` with `><` in Touchdown style.
+        let mut input = CommandInput::new();
+        for ch in ['a', 'a', '0', '@', '4'] {
+            assert!(input.push_char(ch));
+        }
+        let prev_desc = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_desc = build_radar_cells(&state, Some('a'), &prev_desc);
+        assert_eq!(grid_desc[4][8].chars, ['↓', '0']);
+        assert_eq!(grid_desc[4][8].style, CellStyle::PreviewAltitudeStart);
+        assert_eq!(grid_desc[4][11].chars, ['>', '<']);
+        assert_eq!(grid_desc[4][11].style, CellStyle::Touchdown);
+
+        // 2. Pending tick-delayed climb (`aac2@2`) marks `(6,4)` with `↑5`; unchanged (`aa3@2`) marks `→3`.
+        input.clear();
+        for ch in ['a', 'a', 'c', '2', '@', '2'] {
+            assert!(input.push_char(ch));
+        }
+        let prev_climb = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_climb = build_radar_cells(&state, Some('a'), &prev_climb);
+        assert_eq!(grid_climb[4][6].chars, ['↑', '5']);
+        assert_eq!(grid_climb[4][6].style, CellStyle::PreviewAltitudeStart);
+
+        input.clear();
+        for ch in ['a', 'a', '3', '@', '2'] {
+            assert!(input.push_char(ch));
+        }
+        let prev_same = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_same = build_radar_cells(&state, Some('a'), &prev_same);
+        assert_eq!(grid_same[4][6].chars, ['→', '3']);
+        assert_eq!(grid_same[4][6].style, CellStyle::PreviewAltitudeStart);
+
+        // 3. Pending beacon-offset delayed altitude (`aa0@b0b`) marks `(6,4)` with `↓0` (`PreviewAltitudeStart`)
+        //    while keeping Beacon 0 `(7,4)` highlighted as `PreviewTarget`.
+        input.clear();
+        for ch in ['a', 'a', '0', '@', 'b', '0', 'b'] {
+            assert!(input.push_char(ch));
+        }
+        let prev_b0b = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_b0b = build_radar_cells(&state, Some('a'), &prev_b0b);
+        assert_eq!(grid_b0b[4][6].chars, ['↓', '0']);
+        assert_eq!(grid_b0b[4][6].style, CellStyle::PreviewAltitudeStart);
+        assert_eq!(grid_b0b[4][7].chars, ['*', '0']);
+        assert_eq!(grid_b0b[4][7].style, CellStyle::PreviewTarget);
+
+        // 4. Queued delayed altitude renders in Magenta (`ExistingAltitudeStart`), tracks a pending
+        //    turn live, and hides while typing an immediate altitude command (`aa0`).
+        state
+            .apply_command('a', CommandInput::parse_str("aac2@2").unwrap().1)
+            .unwrap();
+        input.clear();
+        assert!(input.push_char('a'));
+        let prev_queued = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_queued = build_radar_cells(&state, Some('a'), &prev_queued);
+        assert_eq!(grid_queued[4][6].chars, ['↑', '5']);
+        assert_eq!(grid_queued[4][6].style, CellStyle::ExistingAltitudeStart);
+
+        // Pending immediate turn NORTH (`atw`) shifts the queued `@2` start marker to `(4,2)`!
+        assert!(input.push_char('t'));
+        assert!(input.push_char('w'));
+        let prev_turn = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_turn = build_radar_cells(&state, Some('a'), &prev_turn);
+        assert_eq!(grid_turn[2][4].chars, ['↑', '5']);
+        assert_eq!(grid_turn[2][4].style, CellStyle::ExistingAltitudeStart);
+
+        // Pending immediate altitude (`aa0`) hides the old queued start marker.
+        input.clear();
+        for ch in ['a', 'a', '0'] {
+            assert!(input.push_char(ch));
+        }
+        let prev_imm_alt = command_preview(&state, &input, cursor, false, opts_on);
+        assert!(prev_imm_alt.existing_altitude_start.is_none());
+        assert!(prev_imm_alt.active_altitude_start.is_none());
+
+        // 5. ANSI UTF-8 rendering emits valid UTF-8 `↑5` (ExistingAltitudeStart) and `↓0` (PreviewAltitudeStart).
+        input.clear();
+        assert!(input.push_char('a'));
+        let mut buf_existing = Vec::new();
+        draw_screen_with_size(
+            &mut buf_existing,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            false,
+            "Ready",
+            Duration::from_secs(5),
+            Instant::now(),
+            opts_on,
+        )
+        .unwrap();
+        let out_existing = String::from_utf8(buf_existing).unwrap();
+        assert!(out_existing.contains(&styled_radar_token(CellStyle::ExistingAltitudeStart, "↑5")));
+
+        for ch in ['a', '0', '@', '4'] {
+            assert!(input.push_char(ch));
+        }
+        let mut buf_active = Vec::new();
+        draw_screen_with_size(
+            &mut buf_active,
+            80,
+            24,
+            &state,
+            &input,
+            cursor,
+            false,
+            "Ready",
+            Duration::from_secs(5),
+            Instant::now(),
+            opts_on,
+        )
+        .unwrap();
+        let out_active = String::from_utf8(buf_active).unwrap();
+        assert!(out_active.contains(&styled_radar_token(CellStyle::PreviewAltitudeStart, "↓0")));
     }
 }

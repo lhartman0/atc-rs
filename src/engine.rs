@@ -4,8 +4,8 @@ use crate::map::{AirspaceMap, Beacon, MAX_OBJECTS};
 use crate::rng::Rng;
 use crate::types::{
     AirportCircleEntry, AltitudeAction, CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger,
-    DelayedAltitude, DelayedCommand, Destination, Direction, HeadingCommand, NavTarget, PlaneKind,
-    PlaneStatus, MAX_DIR,
+    DelayedAltitude, DelayedAltitudeStart, DelayedCommand, Destination, Direction, HeadingCommand,
+    NavTarget, PlaneKind, PlaneStatus, MAX_DIR,
 };
 
 pub const MAX_ALTITUDE: i32 = 9;
@@ -1142,6 +1142,49 @@ impl GameState {
             "{} is not in flight path",
             label
         )))
+    }
+
+    /// Compute the grid cell and altitude transition where a delayed airborne altitude command
+    /// (`da`) will activate along `plane`'s deterministic flight plan, or `None` if `plane` is on
+    /// the ground, the trigger is invalid/out-of-bounds, or the resulting altitude is out of range.
+    pub fn project_delayed_altitude_start(
+        &self,
+        plane: &Plane,
+        da: DelayedAltitude,
+    ) -> Option<DelayedAltitudeStart> {
+        if plane.on_ground || plane.altitude <= 0 {
+            return None;
+        }
+        let (pos, current_alt) = match da.trigger {
+            DelayTrigger::AfterTicks(0) => return None,
+            DelayTrigger::AfterTicks(ticks) => {
+                let mut base = plane.clone();
+                base.delayed_altitude = None;
+                let (projected, _) = self.project_plane_after_ticks(&base, ticks);
+                if !self.map.is_inside_strict(projected.pos) {
+                    return None;
+                }
+                (projected.pos, projected.altitude)
+            }
+            DelayTrigger::Location { location, offset } => self
+                .validate_delayed_altitude_location(plane, location, offset)
+                .ok()?,
+        };
+        let target_alt = match da.action {
+            AltitudeAction::Set(alt) if (0..=MAX_ALTITUDE).contains(&alt) => alt,
+            AltitudeAction::Climb(delta) if delta >= 0 && current_alt + delta <= MAX_ALTITUDE => {
+                current_alt + delta
+            }
+            AltitudeAction::Descend(delta) if delta >= 0 && current_alt - delta >= 0 => {
+                current_alt - delta
+            }
+            _ => return None,
+        };
+        Some(DelayedAltitudeStart {
+            pos,
+            current_alt,
+            target_alt,
+        })
     }
 
     /// Returns `true` if `plane`'s current deterministic flight plan (including climbs/descents,
