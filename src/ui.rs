@@ -20,7 +20,7 @@ use crate::map::{AirspaceMap, MAX_OBJECTS};
 use crate::types::{
     AltitudeLevelOff, CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger, DelayedAltitude,
     DelayedAltitudeStart, DelayedCommand, Destination, Direction, HeadingCommand, NavTarget,
-    PlaneStatus,
+    PlaneKind, PlaneStatus,
 };
 
 /// RAII terminal guard guaranteeing raw mode, mouse capture, and alternate screen are always restored.
@@ -1569,6 +1569,20 @@ fn handle_mouse<W: Write>(
     Ok(())
 }
 
+/// Tick-delay increment/decrement step for `Up`/`Down` arrow keys: prop planes move every 2 ticks,
+/// so stepping by 2 advances/rewinds their projected position by 1 cell per press.
+fn delay_tick_step(state: &GameState, input: &CommandInput) -> i32 {
+    if input
+        .selected_plane()
+        .and_then(|letter| state.find_plane(letter))
+        .is_some_and(|plane| plane.kind == PlaneKind::Prop)
+    {
+        2
+    } else {
+        1
+    }
+}
+
 /// Returns `true` if the user confirmed quitting.
 #[allow(clippy::too_many_arguments)]
 fn handle_key<W: Write>(
@@ -1771,10 +1785,12 @@ fn handle_key<W: Write>(
             SubmitOutcome::Incomplete(_) => {}
         },
         KeyCode::Up if !key.modifiers.contains(KeyModifiers::ALT) => {
-            input.adjust_delay_ticks(1);
+            let step = delay_tick_step(state, input);
+            input.adjust_delay_ticks(step);
         }
         KeyCode::Down if !key.modifiers.contains(KeyModifiers::ALT) => {
-            input.adjust_delay_ticks(-1);
+            let step = delay_tick_step(state, input);
+            input.adjust_delay_ticks(-step);
         }
         KeyCode::Char(ch) => {
             input.push_char(ch);
@@ -7282,5 +7298,144 @@ airport: (6 7 w);
         )
         .unwrap();
         assert_eq!(classic_input.display_text(), "a: turn 90 ");
+
+        // Prop planes increment/decrement by 2 ticks so each press shifts their preview by 1 cell.
+        state.airborne[0].kind = PlaneKind::Prop;
+        state.airborne[0].delayed_altitude = None;
+        state.clock = 0;
+        input.clear();
+        for ch in ['a', 'a', '0'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut ff,
+                &mut sink,
+            )
+            .unwrap();
+        }
+        // Even clock (0): immediate -> 2 (start at (5,4)) -> 4 (start at (6,4)) -> Down -> 2 -> Down -> immediate.
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet after 2 ticks");
+        let prop_prev1 = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(
+            prop_prev1.active_altitude_start.map(|m| m.pos),
+            Some(Coord::new(5, 4))
+        );
+
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet after 4 ticks");
+        let prop_prev2 = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(
+            prop_prev2.active_altitude_start.map(|m| m.pos),
+            Some(Coord::new(6, 4))
+        );
+
+        // Odd clock (1): `@4` still projects 2 movement steps -> start at (6,4), Down -> `@2` -> (5,4).
+        state.clock = 1;
+        let prop_prev_odd2 = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(
+            prop_prev_odd2.active_altitude_start.map(|m| m.pos),
+            Some(Coord::new(6, 4))
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet after 2 ticks");
+        let prop_prev_odd1 = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(
+            prop_prev_odd1.active_altitude_start.map(|m| m.pos),
+            Some(Coord::new(5, 4))
+        );
+
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet");
+
+        // Ground prop plane also increments by 2 ticks.
+        state.ground.push(make_plane(
+            1,
+            PlaneKind::Prop,
+            PlaneStatus::Marked,
+            Coord::new(10, 4),
+            0,
+            30,
+            Destination::Airport(0),
+            Destination::Exit(1),
+            true,
+        ));
+        input.clear();
+        for ch in ['b', 'a', '7'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut ff,
+                &mut sink,
+            )
+            .unwrap();
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "b: altitude 7000 feet after 2 ticks");
     }
 }
