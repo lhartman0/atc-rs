@@ -2,8 +2,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use atc_rs::command::{CommandInput, SubmitOutcome};
 use atc_rs::engine::{
-    beacon_milestone, BeaconPlacementError, GameOverReason, GameState, Plane, PlaneCommand,
-    ENTRY_ALTITUDE, LOW_FUEL_THRESHOLD, SPAWN_CLEARANCE,
+    beacon_milestone, BeaconPlacementError, FastForwardStop, GameOverReason, GameState, Plane,
+    PlaneCommand, ENTRY_ALTITUDE, FAST_FORWARD_MAX_TICKS, LOW_FUEL_THRESHOLD, SPAWN_CLEARANCE,
 };
 use atc_rs::map::{builtin_game_names, load_builtin_map, parse_map, BUILTIN_GAMES};
 use atc_rs::rng::Rng;
@@ -4003,4 +4003,186 @@ fn auto_ignore_is_off_by_default_and_disabled_when_combined_with_classic_mode() 
             "{label}"
         );
     }
+}
+
+#[test]
+fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
+    let map = load_builtin_map("default").unwrap().unwrap();
+
+    // Matches manual stepping on a seeded game: stops on the exact spawn tick.
+    let mut ff = GameState::new(map.clone(), Rng::from_seed(42));
+    let mut manual = GameState::new(map.clone(), Rng::from_seed(42));
+    assert_eq!(ff.planes_spawned, 1);
+    assert!(ff.last_spawned.is_some());
+    let (ticks, stop) = ff.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert!(ticks >= 1);
+    assert_eq!(ff.planes_spawned, 2);
+    let mut manual_ticks = 0;
+    while manual.planes_spawned == 1 {
+        manual.step();
+        manual_ticks += 1;
+    }
+    assert_eq!(ticks, manual_ticks);
+    assert_eq!(stop, FastForwardStop::NewPlane(manual.last_spawned));
+    assert_eq!(ff.clock, manual.clock);
+    assert_eq!(ff.last_spawned, manual.last_spawned);
+
+    // Stops on the exact tick a plane newly reports low fuel, ignoring planes already low on fuel.
+    let mut low_fuel = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    low_fuel.next_plane_tick = 10;
+    low_fuel.airborne.push(Plane {
+        id: 0,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Marked,
+        pos: Coord::new(10, 7),
+        dir: Direction::EAST,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: None,
+        altitude: 7,
+        target_altitude: 7,
+        fuel: LOW_FUEL_THRESHOLD, // Already low on fuel before fast-forward begins.
+        origin: Destination::Exit(0),
+        destination: Destination::Exit(2),
+        on_ground: false,
+    });
+    low_fuel.airborne.push(Plane {
+        id: 1,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Marked,
+        pos: Coord::new(10, 12),
+        dir: Direction::EAST,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: None,
+        altitude: 7,
+        target_altitude: 7,
+        fuel: LOW_FUEL_THRESHOLD + 2, // Hits LOW_FUEL_THRESHOLD after 2 ticks.
+        origin: Destination::Exit(0),
+        destination: Destination::Exit(2),
+        on_ground: false,
+    });
+    let (low_ticks, low_stop) = low_fuel.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert_eq!(low_ticks, 2);
+    assert_eq!(low_stop, FastForwardStop::LowFuel('b'));
+    assert_eq!(low_fuel.find_plane('b').unwrap().fuel, LOW_FUEL_THRESHOLD);
+    // Resuming fast-forward does not stop again for already low-fuel planes; runs until spawn.
+    let (more_ticks, next_stop) = low_fuel.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert_eq!(more_ticks, 8);
+    assert!(matches!(next_stop, FastForwardStop::NewPlane(Some(_))));
+
+    // Stops when an unmarked plane executes a delayed command and becomes marked, while ignoring
+    // already-marked planes and ignored planes whose delayed command keeps them ignored.
+    let mut marked_test = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    marked_test.next_plane_tick = 10;
+    marked_test.airborne.push(Plane {
+        id: 0,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Marked, // Already marked: should not stop fast-forward.
+        pos: Coord::new(10, 3),
+        dir: Direction::EAST,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: None,
+        altitude: 7,
+        target_altitude: 7,
+        fuel: 40,
+        origin: Destination::Exit(6),
+        destination: Destination::Exit(2),
+        on_ground: false,
+    });
+    marked_test.airborne.push(Plane {
+        id: 1,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Ignored, // Stays ignored when delayed command triggers at (12, 17) on tick 1.
+        pos: Coord::new(12, 17),
+        dir: Direction::EAST,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: Some(atc_rs::types::DelayedCommand {
+            location: DelayLocation::Beacon(1),
+            action: HeadingCommand::TurnTo(Direction::NORTH),
+        }),
+        altitude: 5,
+        target_altitude: 5,
+        fuel: 40,
+        origin: Destination::Exit(5),
+        destination: Destination::Exit(0),
+        on_ground: false,
+    });
+    marked_test.airborne.push(Plane {
+        id: 2,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Unmarked, // Reaches Beacon 0 (12, 7) on tick 1, triggers & marks on tick 2.
+        pos: Coord::new(11, 7),
+        dir: Direction::EAST,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: Some(atc_rs::types::DelayedCommand {
+            location: DelayLocation::Beacon(0),
+            action: HeadingCommand::TurnTo(Direction::SOUTH),
+        }),
+        altitude: 7,
+        target_altitude: 7,
+        fuel: 40,
+        origin: Destination::Exit(6),
+        destination: Destination::Exit(4),
+        on_ground: false,
+    });
+    let (mark_ticks, mark_stop) = marked_test.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert_eq!(mark_ticks, 2);
+    assert_eq!(mark_stop, FastForwardStop::Marked('c'));
+    assert_eq!(
+        marked_test.find_plane('c').unwrap().status,
+        PlaneStatus::Marked
+    );
+    assert_eq!(
+        marked_test.find_plane('b').unwrap().status,
+        PlaneStatus::Ignored
+    );
+    // Resuming fast-forward does not re-stop on already-marked planes; runs to spawn on tick 10.
+    let (after_mark_ticks, after_mark_stop) =
+        marked_test.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert_eq!(after_mark_ticks, 8);
+    assert!(matches!(
+        after_mark_stop,
+        FastForwardStop::NewPlane(Some(_))
+    ));
+
+    // Never spawns on an empty deterministic state: the cap bounds the loop.
+    let mut empty = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    assert_eq!(
+        empty.step_until_next_plane(25),
+        (25, FastForwardStop::Limit)
+    );
+    assert_eq!(empty.clock, 25);
+    assert_eq!(empty.planes_spawned, 0);
+
+    // Stops as soon as the game ends.
+    let mut doomed = GameState::new_empty(map, Rng::from_seed(1));
+    for (id, x, dir) in [(0u8, 10, Direction::EAST), (1u8, 13, Direction::WEST)] {
+        doomed.airborne.push(Plane {
+            id,
+            kind: PlaneKind::Jet,
+            status: PlaneStatus::Marked,
+            pos: Coord::new(x, 7),
+            dir,
+            heading_cmd: HeadingCommand::Maintain,
+            delayed: None,
+            altitude: 7,
+            target_altitude: 7,
+            fuel: 40,
+            origin: Destination::Exit(0),
+            destination: Destination::Exit(1),
+            on_ground: false,
+        });
+    }
+    assert_eq!(
+        doomed.step_until_next_plane(FAST_FORWARD_MAX_TICKS),
+        (1, FastForwardStop::GameOver)
+    );
+    assert!(matches!(
+        doomed.game_over,
+        Some(GameOverReason::Collision { .. })
+    ));
+    // Further calls are no-ops once the game is over.
+    assert_eq!(
+        doomed.step_until_next_plane(FAST_FORWARD_MAX_TICKS),
+        (0, FastForwardStop::GameOver)
+    );
 }

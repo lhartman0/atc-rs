@@ -13,7 +13,9 @@ use crossterm::style::{
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 
 use crate::command::{CommandInput, SubmitOutcome};
-use crate::engine::{GameState, Plane, PlaneCommand, MAX_ALTITUDE};
+use crate::engine::{
+    FastForwardStop, GameState, Plane, PlaneCommand, FAST_FORWARD_MAX_TICKS, MAX_ALTITUDE,
+};
 use crate::map::{AirspaceMap, MAX_OBJECTS};
 use crate::types::{
     CircleDir, Coord, DelayLocation, Destination, Direction, HeadingCommand, NavTarget, PlaneStatus,
@@ -889,6 +891,7 @@ pub fn run_interactive_with_options(
     let mut last_tick = Instant::now();
     let tick_interval = Duration::from_secs(state.map.update_secs.max(1));
     let mut quit_early = false;
+    let mut fast_forward: Option<FastForward> = None;
 
     draw_screen(
         &mut stdout,
@@ -905,6 +908,7 @@ pub fn run_interactive_with_options(
     loop {
         if state.is_over() {
             confirm_quit = false;
+            fast_forward = None;
             cursor.deactivate(&mut stdout)?;
             draw_screen(
                 &mut stdout,
@@ -939,7 +943,12 @@ pub fn run_interactive_with_options(
         }
 
         let elapsed = last_tick.elapsed();
-        let remaining = tick_interval.saturating_sub(elapsed);
+        let frame = if fast_forward.is_some() {
+            FAST_FORWARD_FRAME
+        } else {
+            tick_interval
+        };
+        let remaining = frame.saturating_sub(elapsed);
         let poll_timeout = remaining.min(Duration::from_millis(100));
 
         if event::poll(poll_timeout)? {
@@ -953,6 +962,7 @@ pub fn run_interactive_with_options(
                         &mut confirm_quit,
                         &mut last_status,
                         &mut last_tick,
+                        &mut fast_forward,
                         &mut stdout,
                     )? {
                         quit_early = true;
@@ -1011,8 +1021,15 @@ pub fn run_interactive_with_options(
             }
         }
 
-        if !state.is_over() && last_tick.elapsed() >= tick_interval {
-            step_with_notifications(&mut state, &mut last_status);
+        if !state.is_over() && last_tick.elapsed() >= frame {
+            match fast_forward.as_mut() {
+                Some(ff) => {
+                    if ff.tick(&mut state, &mut last_status) {
+                        fast_forward = None;
+                    }
+                }
+                None => step_with_notifications(&mut state, &mut last_status),
+            }
             last_tick = Instant::now();
             draw_screen(
                 &mut stdout,
@@ -1048,6 +1065,82 @@ fn step_with_notifications(state: &mut GameState, last_status: &mut String) {
             "Beacon credit earned ({} ready)! Press * or Tab to place",
             state.beacon_credits
         );
+    }
+}
+
+/// Interval between animated ticks while fast-forwarding to the next plane (`>`).
+const FAST_FORWARD_FRAME: Duration = Duration::from_millis(50);
+
+/// An active fast-forward-to-next-plane session (`>` on an empty prompt; non-classic only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FastForward {
+    start_spawned: u32,
+    start_beacons_earned: u32,
+    ticks: u32,
+}
+
+impl FastForward {
+    fn start(state: &GameState, last_status: &mut String) -> Self {
+        *last_status = "Fast-forwarding to next plane... (any key stops)".to_string();
+        Self {
+            start_spawned: state.planes_spawned,
+            start_beacons_earned: state.beacons_earned,
+            ticks: 0,
+        }
+    }
+
+    /// Advance one tick. Returns `true` (and writes a summary status) once a new plane has
+    /// spawned, an airborne plane newly reports low fuel or becomes marked, the game is over, or
+    /// the safety cap is reached.
+    fn tick(&mut self, state: &mut GameState, last_status: &mut String) -> bool {
+        let stop = state.fast_forward_tick(self.start_spawned);
+        self.ticks += 1;
+        let summary = match stop {
+            Some(FastForwardStop::NewPlane(Some(letter))) => format!(
+                "Fast-forwarded {} ticks: plane {} arrived",
+                self.ticks, letter
+            ),
+            Some(FastForwardStop::NewPlane(None)) => {
+                format!("Fast-forwarded {} ticks: new plane arrived", self.ticks)
+            }
+            Some(FastForwardStop::LowFuel(letter)) => format!(
+                "Fast-forward stopped after {} ticks: plane {} is low on fuel",
+                self.ticks, letter
+            ),
+            Some(FastForwardStop::Marked(letter)) => format!(
+                "Fast-forward stopped after {} ticks: plane {} marked",
+                self.ticks, letter
+            ),
+            Some(FastForwardStop::GameOver) => format!("Fast-forwarded {} ticks", self.ticks),
+            Some(FastForwardStop::Limit) | None if self.ticks >= FAST_FORWARD_MAX_TICKS => {
+                format!(
+                    "Fast-forward stopped after {} ticks: no plane arrived",
+                    self.ticks
+                )
+            }
+            Some(FastForwardStop::Limit) | None => return false,
+        };
+        *last_status = self.with_beacon_note(summary, state);
+        true
+    }
+
+    /// Stop early on user request (any keypress).
+    fn cancel(self, state: &GameState, last_status: &mut String) {
+        *last_status = self.with_beacon_note(
+            format!("Fast-forward stopped after {} ticks", self.ticks),
+            state,
+        );
+    }
+
+    fn with_beacon_note(&self, summary: String, state: &GameState) -> String {
+        if state.beacons_earned > self.start_beacons_earned && state.beacon_credits > 0 {
+            format!(
+                "{}; beacon credit earned ({} ready, * or Tab)",
+                summary, state.beacon_credits
+            )
+        } else {
+            summary
+        }
     }
 }
 
@@ -1091,8 +1184,15 @@ fn handle_key<W: Write>(
     confirm_quit: &mut bool,
     last_status: &mut String,
     last_tick: &mut Instant,
+    fast_forward: &mut Option<FastForward>,
     stdout: &mut W,
 ) -> io::Result<bool> {
+    // Any keypress interrupts an active fast-forward and is otherwise consumed.
+    if let Some(ff) = fast_forward.take() {
+        ff.cancel(state, last_status);
+        return Ok(false);
+    }
+
     if *confirm_quit {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
@@ -1197,6 +1297,14 @@ fn handle_key<W: Write>(
                 input.set_error(err.to_string());
             }
         }
+        return Ok(false);
+    }
+
+    // Fast-forward until the next plane arrives (unless classic mode).
+    if !state.classic_mode && input.is_empty() && key.code == KeyCode::Char('>') {
+        input.error_message = None;
+        input.help_hint = None;
+        *fast_forward = Some(FastForward::start(state, last_status));
         return Ok(false);
     }
 
@@ -1833,6 +1941,239 @@ mod tests {
         assert_eq!(truncate("", 3), "");
     }
 
+    fn press(
+        code: KeyCode,
+        state: &mut GameState,
+        input: &mut CommandInput,
+        cursor: &mut BeaconCursor,
+        last_status: &mut String,
+        fast_forward: &mut Option<FastForward>,
+    ) -> bool {
+        let mut confirm_quit = false;
+        let mut last_tick = Instant::now();
+        let mut buf: Vec<u8> = Vec::new();
+        handle_key(
+            KeyEvent::new(code, KeyModifiers::NONE),
+            state,
+            input,
+            cursor,
+            &mut confirm_quit,
+            last_status,
+            &mut last_tick,
+            fast_forward,
+            &mut buf,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fast_forward_key_starts_and_any_key_cancels() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(7));
+        let mut input = CommandInput::new();
+        let mut cursor = BeaconCursor::new(&state.map);
+        let mut status = String::new();
+        let mut ff = None;
+
+        assert!(!press(
+            KeyCode::Char('>'),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut status,
+            &mut ff
+        ));
+        assert!(ff.is_some());
+        assert!(status.contains("Fast-forwarding"));
+        assert!(input.is_empty());
+
+        // Any key (even a plane letter) cancels and is consumed.
+        assert!(!press(
+            KeyCode::Char('a'),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut status,
+            &mut ff
+        ));
+        assert!(ff.is_none());
+        assert!(input.is_empty());
+        assert_eq!(status, "Fast-forward stopped after 0 ticks");
+
+        // Mid-command, `>` is not a fast-forward trigger.
+        press(
+            KeyCode::Char('a'),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut status,
+            &mut ff,
+        );
+        press(
+            KeyCode::Char('>'),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut status,
+            &mut ff,
+        );
+        assert!(ff.is_none());
+        input.clear();
+
+        // Beacon-cursor mode swallows `>` without starting fast-forward.
+        state.beacon_credits = 1;
+        press(
+            KeyCode::Char('*'),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut status,
+            &mut ff,
+        );
+        assert!(cursor.active);
+        press(
+            KeyCode::Char('>'),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut status,
+            &mut ff,
+        );
+        assert!(ff.is_none());
+    }
+
+    #[test]
+    fn fast_forward_key_disabled_in_classic_mode() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+        let mut state = GameState::new_empty(map, Rng::from_seed(7)).with_classic_mode(true);
+        let mut input = CommandInput::new().with_classic_mode(true);
+        let mut cursor = BeaconCursor::new(&state.map);
+        let mut status = String::from("init");
+        let mut ff = None;
+        press(
+            KeyCode::Char('>'),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut status,
+            &mut ff,
+        );
+        assert!(ff.is_none());
+        assert_eq!(status, "init");
+    }
+
+    #[test]
+    fn fast_forward_tick_stops_on_spawn_low_fuel_game_over_and_cap() {
+        let map = load_builtin_map("default").unwrap().unwrap();
+
+        // Stops on the exact spawn tick and names the new plane.
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(5));
+        state.next_plane_tick = 3;
+        let mut status = String::new();
+        let mut ff = FastForward::start(&state, &mut status);
+        assert!(!ff.tick(&mut state, &mut status));
+        assert!(!ff.tick(&mut state, &mut status));
+        assert!(ff.tick(&mut state, &mut status));
+        assert_eq!(state.clock, 3);
+        let letter = state.last_spawned.unwrap();
+        assert_eq!(
+            status,
+            format!("Fast-forwarded 3 ticks: plane {} arrived", letter)
+        );
+
+        // Stops when an airborne plane newly reports low fuel (takes priority over spawn).
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(5));
+        state.next_plane_tick = 2;
+        state.airborne.push(make_plane(
+            2,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(10, 7),
+            7,
+            crate::engine::LOW_FUEL_THRESHOLD + 2,
+            Destination::Exit(0),
+            Destination::Exit(2),
+            false,
+        ));
+        let mut ff = FastForward::start(&state, &mut status);
+        assert!(!ff.tick(&mut state, &mut status));
+        assert!(ff.tick(&mut state, &mut status));
+        assert_eq!(
+            status,
+            "Fast-forward stopped after 2 ticks: plane c is low on fuel"
+        );
+
+        // Stops when an unmarked plane becomes marked (e.g. delayed beacon command triggers).
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(5));
+        state.next_plane_tick = 10;
+        let mut d = make_plane(
+            3,
+            PlaneKind::Jet,
+            PlaneStatus::Unmarked,
+            Coord::new(11, 7),
+            7,
+            40,
+            Destination::Exit(6),
+            Destination::Exit(4),
+            false,
+        );
+        d.delayed = Some(crate::types::DelayedCommand {
+            location: DelayLocation::Beacon(0), // (12, 7) on default map
+            action: HeadingCommand::TurnTo(Direction::SOUTH),
+        });
+        state.airborne.push(d);
+        let mut ff = FastForward::start(&state, &mut status);
+        assert!(!ff.tick(&mut state, &mut status));
+        assert!(ff.tick(&mut state, &mut status));
+        assert_eq!(status, "Fast-forward stopped after 2 ticks: plane d marked");
+
+        // Stops on game over (head-on collision).
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(5));
+        let mut a = make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(10, 7),
+            7,
+            40,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        );
+        a.dir = Direction::EAST;
+        let mut b = make_plane(
+            1,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(13, 7),
+            7,
+            40,
+            Destination::Exit(0),
+            Destination::Exit(1),
+            false,
+        );
+        b.dir = Direction::WEST;
+        state.airborne.push(a);
+        state.airborne.push(b);
+        let mut ff = FastForward::start(&state, &mut status);
+        assert!(ff.tick(&mut state, &mut status));
+        assert!(state.is_over());
+        assert_eq!(status, "Fast-forwarded 1 ticks");
+
+        // Safety cap when nothing can ever spawn.
+        let mut state = GameState::new_empty(map, Rng::from_seed(5));
+        let mut ff = FastForward::start(&state, &mut status);
+        ff.ticks = FAST_FORWARD_MAX_TICKS - 1;
+        assert!(ff.tick(&mut state, &mut status));
+        assert!(status.contains("no plane arrived"));
+
+        // Beacon credits earned during a fast-forward are mentioned in the summary.
+        state.beacons_earned += 1;
+        state.beacon_credits = 1;
+        ff.cancel(&state, &mut status);
+        assert!(status.contains("beacon credit earned (1 ready"));
+    }
+
     #[test]
     fn handle_key_covers_control_navigation_and_command_submission() {
         let map = load_builtin_map("default").unwrap().unwrap();
@@ -1865,6 +2206,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -1877,6 +2219,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -1892,6 +2235,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -1905,6 +2249,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -1919,6 +2264,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -1933,6 +2279,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -1948,6 +2295,7 @@ mod tests {
                 &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
+                &mut None,
                 &mut buf,
             )
             .unwrap();
@@ -1963,6 +2311,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -1976,6 +2325,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -1989,6 +2339,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2002,6 +2353,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2013,6 +2365,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2027,6 +2380,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2041,6 +2395,7 @@ mod tests {
                 &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
+                &mut None,
                 &mut buf,
             )
             .unwrap();
@@ -2053,6 +2408,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2071,6 +2427,7 @@ mod tests {
                 &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
+                &mut None,
                 &mut buf,
             )
             .unwrap();
@@ -2083,6 +2440,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2102,6 +2460,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2131,6 +2490,7 @@ mod tests {
                 &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
+                &mut None,
                 &mut buf,
             )
             .unwrap();
@@ -2143,6 +2503,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2158,6 +2519,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2174,6 +2536,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2188,6 +2551,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2204,6 +2568,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2230,6 +2595,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2243,6 +2609,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -2258,6 +2625,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -2273,6 +2641,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -2296,6 +2665,7 @@ mod tests {
                 &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
+                &mut None,
                 &mut buf,
             )
             .unwrap());
@@ -2318,6 +2688,7 @@ mod tests {
                 &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
+                &mut None,
                 &mut buf,
             )
             .unwrap());
@@ -2344,6 +2715,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2381,6 +2753,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2406,6 +2779,7 @@ mod tests {
                 &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
+                &mut None,
                 &mut buf,
             )
             .unwrap();
@@ -2420,6 +2794,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2434,6 +2809,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2446,6 +2822,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2538,6 +2915,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2549,6 +2927,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2562,6 +2941,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2574,6 +2954,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -2909,6 +3290,7 @@ mod tests {
                 &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
+                &mut None,
                 &mut buf,
             )
             .unwrap();
@@ -5116,6 +5498,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -5134,6 +5517,7 @@ mod tests {
                 &mut confirm_quit,
                 &mut last_status,
                 &mut last_tick,
+                &mut None,
                 &mut buf,
             )
             .unwrap();
@@ -5147,6 +5531,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -5160,6 +5545,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -5179,6 +5565,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -5199,6 +5586,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -5219,6 +5607,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -5240,6 +5629,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -5251,6 +5641,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -5279,6 +5670,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -5290,6 +5682,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -5305,6 +5698,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap());
@@ -5321,6 +5715,7 @@ mod tests {
             &mut confirm_quit,
             &mut last_status,
             &mut last_tick,
+            &mut None,
             &mut buf,
         )
         .unwrap();
@@ -5395,6 +5790,7 @@ mod tests {
                     &mut confirm_quit,
                     last_status,
                     &mut last_tick,
+                    &mut None,
                     &mut buf,
                 )
                 .unwrap();
@@ -5407,6 +5803,7 @@ mod tests {
                 &mut confirm_quit,
                 last_status,
                 &mut last_tick,
+                &mut None,
                 &mut buf,
             )
             .unwrap();
