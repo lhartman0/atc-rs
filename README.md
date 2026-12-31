@@ -61,7 +61,7 @@ All commands begin with a plane letter (`a`–`z`, case-insensitive).
 | `tt[abe*]<n>` | Turn towards airport / beacon / exit `#n` |
 | `c` / `cl` / `cr` | Circle (clockwise by default, or left/right) |
 | `a[b*a]<n>[ba]` / `@[b*a]<n>[ba]` | Append to any turn, circle, or (unless `-c`) airborne altitude command to execute upon reaching beacon `#n` (or airport `#n`, unless `-c`; circles at airports enter a left/right holding pattern lined up with the runway). Outside `-c`, append `b` (1 space before) or `a` (1 space after) after the digit to shift the trigger cell by ±1 space along the flight path (not supported for delayed airport circles) |
-| `a[t]<n>` / `@[t]<n>` | Append to any turn, circle, or altitude/takeoff command (unless `-c`) to execute after `n` game clock ticks (`1`–`999`, optional `t` prefix; e.g. `atd@3`, `aa0@t4`, `ba7@2`). A plane may hold both a delayed heading and a delayed altitude simultaneously |
+| `a[t]<n>` / `@[t]<n>` | Append to any turn, circle, or altitude/takeoff command (unless `-c`) to execute after `n` game clock ticks (`1`–`999`, optional `t` prefix; e.g. `atd@3`, `aa0@t4`, `ba7@2`). Press `Up`/`Down` arrow keys while entering a delayable command (or its tick count) to increment/decrement `n` live (`0` returns to immediate). A plane may hold both a delayed heading and a delayed altitude simultaneously |
 | `m` / `i` / `u` | Mark / Ignore / Unmark plane (auto-marks on new altitude/turn/circle unless `-c`; with `-i`, also auto-ignores safe exit/landing courses and auto-unmarks off-course delays) |
 | `*` / `Tab` (empty) | Enter live beacon-placement mode (arrows/`hjkl`/click, `Enter` place, `Esc` cancel) |
 | `?` | Show valid next keys |

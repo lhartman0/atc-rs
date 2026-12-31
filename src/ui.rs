@@ -1770,6 +1770,12 @@ fn handle_key<W: Write>(
             }
             SubmitOutcome::Incomplete(_) => {}
         },
+        KeyCode::Up if !key.modifiers.contains(KeyModifiers::ALT) => {
+            input.adjust_delay_ticks(1);
+        }
+        KeyCode::Down if !key.modifiers.contains(KeyModifiers::ALT) => {
+            input.adjust_delay_ticks(-1);
+        }
         KeyCode::Char(ch) => {
             input.push_char(ch);
         }
@@ -7005,5 +7011,276 @@ airport: (6 7 w);
         let grid_exit_ex = build_radar_cells(&state, Some('a'), &prev_exit_ex);
         assert_eq!(grid_exit_ex[4][13].chars, ['1', ' ']);
         assert_eq!(grid_exit_ex[4][13].style, CellStyle::ExistingAltitude);
+    }
+
+    #[test]
+    fn up_down_arrow_keys_adjust_tick_delay_and_slide_preview_live() {
+        let map_src = "\
+            update = 5; newplane = 10; width = 14; height = 9;\n\
+            exit: (0 4 d) (13 4 a);\n\
+            beacon: (7 4);\n\
+            airport: (10 4 d);\n";
+        let map = parse_map("arrow_delay", map_src).unwrap();
+        let mut cursor = BeaconCursor::new(&map);
+        let mut state = GameState::new_empty(map, Rng::from_seed(42));
+        state.airborne.push(make_plane(
+            0,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(4, 4),
+            3,
+            30,
+            Destination::Exit(0),
+            Destination::Airport(0),
+            false,
+        ));
+
+        let opts_on = UiOptions {
+            highlight_commands: true,
+        };
+        let mut input = CommandInput::new();
+        let mut confirm_quit = false;
+        let mut last_status = String::new();
+        let mut last_tick = Instant::now();
+        let mut ff = None;
+        let mut sink = Vec::new();
+
+        // Type immediate `aa0`, then press Up 3 times to scrub `aa0` -> `@1` -> `@2` -> `@3`.
+        for ch in ['a', 'a', '0'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut ff,
+                &mut sink,
+            )
+            .unwrap();
+        }
+        assert_eq!(input.display_text(), "a: altitude 0000 feet");
+
+        // Down at immediate command is a no-op; Alt+Up is ignored.
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet");
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::ALT),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet");
+
+        // Up 1 -> after 1 tick: start marker `↓0` at (5,4), touchdown `><` at (8,4).
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet after 1 tick");
+        let prev1 = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(
+            prev1.active_altitude_start.map(|m| m.pos),
+            Some(Coord::new(5, 4))
+        );
+        let grid1 = build_radar_cells(&state, Some('a'), &prev1);
+        assert_eq!(grid1[4][5].chars, ['↓', '0']);
+        assert_eq!(grid1[4][8].chars, ['>', '<']);
+
+        // Up 2 -> after 2 ticks: start at (6,4), touchdown `><` at (9,4).
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet after 2 ticks");
+        let prev2 = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(
+            prev2.active_altitude_start.map(|m| m.pos),
+            Some(Coord::new(6, 4))
+        );
+        let grid2 = build_radar_cells(&state, Some('a'), &prev2);
+        assert_eq!(grid2[4][6].chars, ['↓', '0']);
+        assert_eq!(grid2[4][9].chars, ['>', '<']);
+
+        // Up 3 -> after 3 ticks: start at (7,4), touchdown right on Airport 0 (10,4).
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet after 3 ticks");
+        let prev3 = command_preview(&state, &input, cursor, false, opts_on);
+        assert_eq!(
+            prev3.active_altitude_start.map(|m| m.pos),
+            Some(Coord::new(7, 4))
+        );
+        let grid3 = build_radar_cells(&state, Some('a'), &prev3);
+        assert_eq!(grid3[4][7].chars, ['*', '0']);
+        assert_eq!(grid3[4][7].style, CellStyle::PreviewAltitude);
+        assert_eq!(grid3[4][10].style, CellStyle::Touchdown);
+
+        // Down slides back to 2 ticks, then Alt+Down is ignored, then Enter submits `@2`.
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet after 2 ticks");
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: altitude 0000 feet after 2 ticks");
+
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(last_status, "Sent: a: altitude 0000 feet after 2 ticks");
+        assert_eq!(
+            state.airborne[0]
+                .delayed_altitude
+                .map(|d| (d.action, d.trigger)),
+            Some((
+                crate::types::AltitudeAction::Set(0),
+                DelayTrigger::after_ticks(2)
+            ))
+        );
+
+        // Down from 1 tick returns cleanly to immediate command.
+        for ch in ['a', 't', 'd'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut ff,
+                &mut sink,
+            )
+            .unwrap();
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: turn 90 after 1 tick");
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: turn 90 ");
+
+        // Classic mode ignores Up/Down on commands.
+        let mut classic_input = CommandInput::new().with_classic_mode(true);
+        for ch in ['a', 't', 'd'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut classic_input,
+                &mut cursor,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut ff,
+                &mut sink,
+            )
+            .unwrap();
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut state,
+            &mut classic_input,
+            &mut cursor,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(classic_input.display_text(), "a: turn 90 ");
     }
 }

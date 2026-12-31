@@ -235,9 +235,9 @@ impl CommandInput {
             ParserState::DelayTicksFirst => "1-9 (ticks)",
             ParserState::DelayTicks { digits, .. } => {
                 if digits < MAX_DELAY_TICK_DIGITS {
-                    "0-9 (more ticks) <Enter>"
+                    "0-9/Up/Down (ticks) <Enter>"
                 } else {
-                    "<Enter> to execute | . tick | <Backspace> to edit"
+                    "Up/Down (ticks) | <Enter> to execute | . tick | <Backspace> to edit"
                 }
             }
             ParserState::Done => "<Enter> to execute | . tick | <Backspace> to edit",
@@ -644,6 +644,101 @@ impl CommandInput {
             true
         } else {
             false
+        }
+    }
+
+    fn push_delay_tick_frames(&mut self, ticks: u32) {
+        let base = self.current().clone();
+        let text = ticks.to_string();
+        let mut accum = 0u32;
+        for (i, byte) in text.bytes().enumerate() {
+            accum = accum * 10 + (byte - b'0') as u32;
+            let updated_cmd = base
+                .command
+                .clone()
+                .map(|cmd| attach_delay(cmd, DelayTrigger::after_ticks(accum)));
+            self.stack.push(Frame {
+                state: ParserState::DelayTicks {
+                    ticks: accum,
+                    digits: (i + 1) as u8,
+                },
+                display: String::new(),
+                plane: base.plane,
+                command: updated_cmd,
+            });
+        }
+    }
+
+    fn pop_delay_clause(&mut self) {
+        while matches!(
+            self.current().state,
+            ParserState::DelayTicks { .. } | ParserState::DelayTicksFirst
+        ) {
+            self.stack.pop();
+        }
+        if self.current().state == ParserState::DelayObj {
+            self.stack.pop();
+        }
+    }
+
+    /// Adjust the tick-delay count by `delta` (e.g., `+1` for Up arrow, `-1` for Down arrow) in
+    /// non-classic mode.
+    ///
+    /// - From a delayable immediate command (`aa0`, `atd`, `ac`, `atl`, etc.) or `DelayObj` /
+    ///   `DelayTicksFirst` (`aa0@`, `aa0@t`), positive `delta` enters tick-delay mode starting at
+    ///   `delta.clamp(1, MAX_DELAY_TICKS)`.
+    /// - From `DelayTicks { ticks, .. }`, increments/decrements `ticks` within `1..=MAX_DELAY_TICKS`,
+    ///   or returns cleanly to the immediate command when adjusted to `<= 0`.
+    /// - Returns `true` if the command buffer was updated.
+    pub fn adjust_delay_ticks(&mut self, delta: i32) -> bool {
+        if self.classic_mode || delta == 0 {
+            return false;
+        }
+        let cur = self.current().clone();
+        match cur.state {
+            ParserState::DelayOpt | ParserState::CircleDir | ParserState::TurnRelDir { .. } => {
+                if delta <= 0 {
+                    return false;
+                }
+                self.help_hint = None;
+                self.error_message = None;
+                self.stack.push(Frame {
+                    state: ParserState::DelayObj,
+                    display: "at ".to_string(),
+                    plane: cur.plane,
+                    command: cur.command,
+                });
+                let next = (delta as u32).clamp(1, MAX_DELAY_TICKS);
+                self.push_delay_tick_frames(next);
+                true
+            }
+            ParserState::DelayObj | ParserState::DelayTicksFirst => {
+                self.help_hint = None;
+                self.error_message = None;
+                if delta > 0 {
+                    let next = (delta as u32).clamp(1, MAX_DELAY_TICKS);
+                    self.push_delay_tick_frames(next);
+                } else {
+                    self.pop_delay_clause();
+                }
+                true
+            }
+            ParserState::DelayTicks { ticks, .. } => {
+                self.help_hint = None;
+                self.error_message = None;
+                let next = (ticks as i64) + (delta as i64);
+                if next <= 0 {
+                    self.pop_delay_clause();
+                } else {
+                    let clamped = (next as u32).min(MAX_DELAY_TICKS);
+                    while matches!(self.current().state, ParserState::DelayTicks { .. }) {
+                        self.stack.pop();
+                    }
+                    self.push_delay_tick_frames(clamped);
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1174,7 +1269,7 @@ mod tests {
         // Singular 1 tick -> multi-digit 12 ticks -> max 3 digits (125) -> 4th digit rejected.
         assert!(ci.push_char('1'));
         assert_eq!(ci.display_text(), "a: turn 90 after 1 tick");
-        assert_eq!(ci.available_help(), "0-9 (more ticks) <Enter>");
+        assert_eq!(ci.available_help(), "0-9/Up/Down (ticks) <Enter>");
         assert_eq!(
             ci.pending_command(),
             Some(&PlaneCommand::TurnTo {
@@ -1188,7 +1283,7 @@ mod tests {
         assert_eq!(ci.display_text(), "a: turn 90 after 125 ticks");
         assert_eq!(
             ci.available_help(),
-            "<Enter> to execute | . tick | <Backspace> to edit"
+            "Up/Down (ticks) | <Enter> to execute | . tick | <Backspace> to edit"
         );
         assert!(!ci.push_char('0')); // 4th digit rejected.
 
@@ -1368,5 +1463,120 @@ mod tests {
                 command: PlaneCommand::Descend(2),
             }
         );
+    }
+
+    #[test]
+    fn up_down_adjust_delay_ticks_scrubs_counts_and_respects_bounds_and_classic_mode() {
+        // Non-delayable states ignore adjust_delay_ticks.
+        let mut ci = CommandInput::new();
+        assert!(!ci.adjust_delay_ticks(1)); // Plane
+        assert!(ci.push_char('a'));
+        assert!(!ci.adjust_delay_ticks(1)); // Action
+        assert!(ci.push_char('m'));
+        assert!(!ci.adjust_delay_ticks(1)); // Done
+
+        // Immediate altitude (`aa0`): Down is a no-op; Up steps 0 -> 1 -> 2 -> ... -> 10 -> 9 -> ... -> 0.
+        ci.clear();
+        for ch in ['a', 'a', '0'] {
+            assert!(ci.push_char(ch));
+        }
+        assert!(!ci.adjust_delay_ticks(0));
+        assert!(!ci.adjust_delay_ticks(-1));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet");
+
+        assert!(ci.adjust_delay_ticks(1));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet after 1 tick");
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::DelayedAltitude {
+                action: AltitudeAction::Set(0),
+                trigger: DelayTrigger::after_ticks(1),
+            })
+        );
+
+        // Increment across 1-digit -> 2-digit boundary (9 -> 10) and verify backspace + digit typing stay consistent.
+        assert!(ci.adjust_delay_ticks(8));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet after 9 ticks");
+        assert!(ci.adjust_delay_ticks(1));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet after 10 ticks");
+        assert!(ci.push_char('5'));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet after 105 ticks");
+        ci.backspace();
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet after 10 ticks");
+        ci.backspace();
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet after 1 tick");
+
+        // Clamps at MAX_DELAY_TICKS (999).
+        assert!(ci.adjust_delay_ticks(10_000));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet after 999 ticks");
+        assert!(ci.adjust_delay_ticks(1));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet after 999 ticks");
+        assert!(ci.adjust_delay_ticks(-998));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet after 1 tick");
+
+        // Decrementing from 1 returns cleanly to immediate SetAltitude(0).
+        assert!(ci.adjust_delay_ticks(-1));
+        assert_eq!(ci.display_text(), "a: altitude 0000 feet");
+        assert_eq!(ci.pending_command(), Some(&PlaneCommand::SetAltitude(0)));
+        assert!(!ci.adjust_delay_ticks(-1));
+
+        // Works from CircleDir (`ac`) and TurnRelDir (`atl`), plus DelayObj (`atd@`) and DelayTicksFirst (`atd@t`).
+        ci.clear();
+        for ch in ['a', 'c'] {
+            assert!(ci.push_char(ch));
+        }
+        assert!(ci.adjust_delay_ticks(1));
+        assert_eq!(ci.display_text(), "a: circle after 1 tick");
+        assert!(ci.adjust_delay_ticks(-1));
+        assert_eq!(ci.display_text(), "a: circle ");
+
+        ci.clear();
+        for ch in ['a', 't', 'l'] {
+            assert!(ci.push_char(ch));
+        }
+        assert!(ci.adjust_delay_ticks(2));
+        assert_eq!(ci.display_text(), "a: turn left after 2 ticks");
+        assert!(ci.adjust_delay_ticks(-2));
+        assert_eq!(ci.display_text(), "a: turn left ");
+
+        ci.clear();
+        for ch in ['a', 't', 'd', '@'] {
+            assert!(ci.push_char(ch));
+        }
+        assert!(ci.adjust_delay_ticks(1));
+        assert_eq!(ci.display_text(), "a: turn 90 after 1 tick");
+        ci.backspace(); // Back to DelayObj
+        assert_eq!(ci.display_text(), "a: turn 90 at ");
+        assert!(ci.adjust_delay_ticks(-1)); // Down from DelayObj pops back to immediate
+        assert_eq!(ci.display_text(), "a: turn 90 ");
+
+        for ch in ['@', 't'] {
+            assert!(ci.push_char(ch));
+        }
+        assert_eq!(ci.display_text(), "a: turn 90 after ");
+        assert!(ci.adjust_delay_ticks(1));
+        assert_eq!(ci.display_text(), "a: turn 90 after 1 tick");
+        ci.backspace(); // Back to DelayTicksFirst (`atd@t`)
+        assert_eq!(ci.display_text(), "a: turn 90 after ");
+        assert!(ci.adjust_delay_ticks(-1)); // Down from DelayTicksFirst pops back to immediate
+        assert_eq!(ci.display_text(), "a: turn 90 ");
+
+        // DelayNum / DelayOffset (`atd@b0`) ignore adjust_delay_ticks.
+        for ch in ['@', 'b'] {
+            assert!(ci.push_char(ch));
+        }
+        assert!(!ci.adjust_delay_ticks(1));
+        assert!(ci.push_char('0'));
+        assert!(!ci.adjust_delay_ticks(1));
+
+        // Classic mode disables adjust_delay_ticks everywhere.
+        let mut classic = CommandInput::new().with_classic_mode(true);
+        for ch in ['a', 't', 'd'] {
+            assert!(classic.push_char(ch));
+        }
+        assert!(!classic.adjust_delay_ticks(1));
+        assert!(classic.push_char('@'));
+        assert!(!classic.adjust_delay_ticks(1));
+        assert!(!classic.adjust_delay_ticks(-1));
     }
 }
