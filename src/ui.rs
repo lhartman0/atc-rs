@@ -13,7 +13,9 @@ use crossterm::style::{
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 
 use crate::command::{CommandInput, SubmitOutcome};
-use crate::engine::{GameState, Plane, PlaneCommand, FAST_FORWARD_MAX_TICKS, MAX_ALTITUDE};
+use crate::engine::{
+    FastForwardStop, GameState, Plane, PlaneCommand, FAST_FORWARD_MAX_TICKS, MAX_ALTITUDE,
+};
 use crate::map::{AirspaceMap, MAX_OBJECTS};
 use crate::types::{
     CircleDir, Coord, DelayLocation, Destination, Direction, HeadingCommand, NavTarget, PlaneStatus,
@@ -1088,27 +1090,31 @@ impl FastForward {
     }
 
     /// Advance one tick. Returns `true` (and writes a summary status) once a new plane has
-    /// spawned, the game is over, or the safety cap is reached.
+    /// spawned, an airborne plane newly reports low fuel, the game is over, or the safety cap is
+    /// reached.
     fn tick(&mut self, state: &mut GameState, last_status: &mut String) -> bool {
-        step_with_notifications(state, last_status);
+        let stop = state.fast_forward_tick(self.start_spawned);
         self.ticks += 1;
-        let summary = if state.planes_spawned != self.start_spawned {
-            match state.last_spawned {
-                Some(letter) => format!(
-                    "Fast-forwarded {} ticks: plane {} arrived",
-                    self.ticks, letter
-                ),
-                None => format!("Fast-forwarded {} ticks: new plane arrived", self.ticks),
+        let summary = match stop {
+            Some(FastForwardStop::NewPlane(Some(letter))) => format!(
+                "Fast-forwarded {} ticks: plane {} arrived",
+                self.ticks, letter
+            ),
+            Some(FastForwardStop::NewPlane(None)) => {
+                format!("Fast-forwarded {} ticks: new plane arrived", self.ticks)
             }
-        } else if state.is_over() {
-            format!("Fast-forwarded {} ticks", self.ticks)
-        } else if self.ticks >= FAST_FORWARD_MAX_TICKS {
-            format!(
-                "Fast-forward stopped after {} ticks: no plane arrived",
-                self.ticks
-            )
-        } else {
-            return false;
+            Some(FastForwardStop::LowFuel(letter)) => format!(
+                "Fast-forward stopped after {} ticks: plane {} is low on fuel",
+                self.ticks, letter
+            ),
+            Some(FastForwardStop::GameOver) => format!("Fast-forwarded {} ticks", self.ticks),
+            Some(FastForwardStop::Limit) | None if self.ticks >= FAST_FORWARD_MAX_TICKS => {
+                format!(
+                    "Fast-forward stopped after {} ticks: no plane arrived",
+                    self.ticks
+                )
+            }
+            Some(FastForwardStop::Limit) | None => return false,
         };
         *last_status = self.with_beacon_note(summary, state);
         true
@@ -2053,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_forward_tick_stops_on_spawn_game_over_and_cap() {
+    fn fast_forward_tick_stops_on_spawn_low_fuel_game_over_and_cap() {
         let map = load_builtin_map("default").unwrap().unwrap();
 
         // Stops on the exact spawn tick and names the new plane.
@@ -2069,6 +2075,28 @@ mod tests {
         assert_eq!(
             status,
             format!("Fast-forwarded 3 ticks: plane {} arrived", letter)
+        );
+
+        // Stops when an airborne plane newly reports low fuel (takes priority over spawn).
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(5));
+        state.next_plane_tick = 2;
+        state.airborne.push(make_plane(
+            2,
+            PlaneKind::Jet,
+            PlaneStatus::Marked,
+            Coord::new(10, 7),
+            7,
+            crate::engine::LOW_FUEL_THRESHOLD + 2,
+            Destination::Exit(0),
+            Destination::Exit(2),
+            false,
+        ));
+        let mut ff = FastForward::start(&state, &mut status);
+        assert!(!ff.tick(&mut state, &mut status));
+        assert!(ff.tick(&mut state, &mut status));
+        assert_eq!(
+            status,
+            "Fast-forward stopped after 2 ticks: plane c is low on fuel"
         );
 
         // Stops on game over (head-on collision).

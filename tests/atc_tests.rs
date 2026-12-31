@@ -2,8 +2,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use atc_rs::command::{CommandInput, SubmitOutcome};
 use atc_rs::engine::{
-    beacon_milestone, BeaconPlacementError, GameOverReason, GameState, Plane, PlaneCommand,
-    ENTRY_ALTITUDE, FAST_FORWARD_MAX_TICKS, LOW_FUEL_THRESHOLD, SPAWN_CLEARANCE,
+    beacon_milestone, BeaconPlacementError, FastForwardStop, GameOverReason, GameState, Plane,
+    PlaneCommand, ENTRY_ALTITUDE, FAST_FORWARD_MAX_TICKS, LOW_FUEL_THRESHOLD, SPAWN_CLEARANCE,
 };
 use atc_rs::map::{builtin_game_names, load_builtin_map, parse_map, BUILTIN_GAMES};
 use atc_rs::rng::Rng;
@@ -4014,7 +4014,7 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
     let mut manual = GameState::new(map.clone(), Rng::from_seed(42));
     assert_eq!(ff.planes_spawned, 1);
     assert!(ff.last_spawned.is_some());
-    let ticks = ff.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    let (ticks, stop) = ff.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
     assert!(ticks >= 1);
     assert_eq!(ff.planes_spawned, 2);
     let mut manual_ticks = 0;
@@ -4023,12 +4023,58 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
         manual_ticks += 1;
     }
     assert_eq!(ticks, manual_ticks);
+    assert_eq!(stop, FastForwardStop::NewPlane(manual.last_spawned));
     assert_eq!(ff.clock, manual.clock);
     assert_eq!(ff.last_spawned, manual.last_spawned);
 
+    // Stops on the exact tick a plane newly reports low fuel, ignoring planes already low on fuel.
+    let mut low_fuel = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    low_fuel.next_plane_tick = 10;
+    low_fuel.airborne.push(Plane {
+        id: 0,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Marked,
+        pos: Coord::new(10, 7),
+        dir: Direction::EAST,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: None,
+        altitude: 7,
+        target_altitude: 7,
+        fuel: LOW_FUEL_THRESHOLD, // Already low on fuel before fast-forward begins.
+        origin: Destination::Exit(0),
+        destination: Destination::Exit(2),
+        on_ground: false,
+    });
+    low_fuel.airborne.push(Plane {
+        id: 1,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Marked,
+        pos: Coord::new(10, 12),
+        dir: Direction::EAST,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: None,
+        altitude: 7,
+        target_altitude: 7,
+        fuel: LOW_FUEL_THRESHOLD + 2, // Hits LOW_FUEL_THRESHOLD after 2 ticks.
+        origin: Destination::Exit(0),
+        destination: Destination::Exit(2),
+        on_ground: false,
+    });
+    let (low_ticks, low_stop) = low_fuel.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert_eq!(low_ticks, 2);
+    assert_eq!(low_stop, FastForwardStop::LowFuel('b'));
+    assert_eq!(low_fuel.find_plane('b').unwrap().fuel, LOW_FUEL_THRESHOLD);
+    // Resuming fast-forward does not stop again for already low-fuel planes; runs until spawn.
+    let (more_ticks, next_stop) = low_fuel.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert_eq!(more_ticks, 8);
+    assert!(matches!(next_stop, FastForwardStop::NewPlane(Some(_))));
+
     // Never spawns on an empty deterministic state: the cap bounds the loop.
     let mut empty = GameState::new_empty(map.clone(), Rng::from_seed(1));
-    assert_eq!(empty.step_until_next_plane(25), 25);
+    assert_eq!(
+        empty.step_until_next_plane(25),
+        (25, FastForwardStop::Limit)
+    );
     assert_eq!(empty.clock, 25);
     assert_eq!(empty.planes_spawned, 0);
 
@@ -4051,11 +4097,17 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
             on_ground: false,
         });
     }
-    assert_eq!(doomed.step_until_next_plane(FAST_FORWARD_MAX_TICKS), 1);
+    assert_eq!(
+        doomed.step_until_next_plane(FAST_FORWARD_MAX_TICKS),
+        (1, FastForwardStop::GameOver)
+    );
     assert!(matches!(
         doomed.game_over,
         Some(GameOverReason::Collision { .. })
     ));
     // Further calls are no-ops once the game is over.
-    assert_eq!(doomed.step_until_next_plane(FAST_FORWARD_MAX_TICKS), 0);
+    assert_eq!(
+        doomed.step_until_next_plane(FAST_FORWARD_MAX_TICKS),
+        (0, FastForwardStop::GameOver)
+    );
 }
