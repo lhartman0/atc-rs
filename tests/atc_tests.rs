@@ -9,8 +9,8 @@ use atc_rs::map::{builtin_game_names, load_builtin_map, parse_map, BUILTIN_GAMES
 use atc_rs::rng::Rng;
 use atc_rs::score::{finish_game, format_score_table, load_scores, record_score, ScoreEntry};
 use atc_rs::types::{
-    CircleDir, Coord, DelayLocation, Destination, Direction, HeadingCommand, NavTarget, PlaneKind,
-    PlaneStatus,
+    CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger, Destination, Direction,
+    HeadingCommand, NavTarget, PlaneKind, PlaneStatus,
 };
 use atc_rs::ui::{render_radar_plain, screen_to_radar_coord, RunResult};
 
@@ -116,7 +116,7 @@ fn command_parser_matches_all_bsd_manpage_examples() {
             PlaneCommand::TurnRelative {
                 clockwise: false,
                 steps: 1,
-                at: Some(DelayLocation::Beacon(1)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(1))),
             }
         ))
     );
@@ -140,7 +140,7 @@ fn command_parser_matches_all_bsd_manpage_examples() {
             'g',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Exit(4),
-                at: Some(DelayLocation::Beacon(2)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(2))),
             }
         ))
     );
@@ -176,7 +176,7 @@ fn command_parser_matches_all_bsd_manpage_examples() {
             'b',
             PlaneCommand::Circle {
                 dir: CircleDir::Left,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             }
         ))
     );
@@ -490,7 +490,7 @@ fn delayed_beacon_command_executes_and_remarks_unmarked_plane() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -543,20 +543,20 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
     for cmd in [
         PlaneCommand::TurnTo {
             dir: Direction::NORTH,
-            at: Some(DelayLocation::Beacon(0)),
+            at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
         },
         PlaneCommand::TurnRelative {
             clockwise: true,
             steps: 1,
-            at: Some(DelayLocation::Beacon(0)),
+            at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
         },
         PlaneCommand::TurnTowards {
             target: NavTarget::Exit(0),
-            at: Some(DelayLocation::Beacon(0)),
+            at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
         },
         PlaneCommand::Circle {
             dir: CircleDir::Left,
-            at: Some(DelayLocation::Beacon(0)),
+            at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
         },
     ] {
         let err = state.apply_command('a', cmd).unwrap_err();
@@ -571,7 +571,7 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::NORTH,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -583,7 +583,7 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
             'a',
             PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at: Some(DelayLocation::Beacon(1)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(1))),
             },
         )
         .unwrap_err();
@@ -600,7 +600,7 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap_err();
@@ -623,7 +623,7 @@ fn delayed_beacon_flight_path_validation_matches_bsd_atc() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -910,7 +910,7 @@ fn beacon_placement_rules_and_immediate_command_usability() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at: Some(DelayLocation::Beacon(2)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(2))),
             },
         )
         .is_err());
@@ -933,7 +933,7 @@ fn beacon_placement_rules_and_immediate_command_usability() {
             'b',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at: Some(DelayLocation::Beacon(2)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(2))),
             },
         )
         .unwrap();
@@ -1034,7 +1034,7 @@ fn classic_mode_disables_earned_live_beacons() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -1293,7 +1293,7 @@ fn command_input_covers_all_states_help_hints_and_rejections() {
             'a',
             PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at: Some(DelayLocation::Beacon(1)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(1))),
             }
         ))
     );
@@ -1345,7 +1345,7 @@ fn command_input_covers_all_states_help_hints_and_rejections() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::NORTH,
-                at: Some(DelayLocation::Beacon(2)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(2))),
             }
         ))
     );
@@ -1459,7 +1459,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             PlaneCommand::TurnRelative {
                 clockwise: false,
                 steps: 1,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -1474,7 +1474,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::Circle {
                 dir: CircleDir::Left,
-                at: Some(DelayLocation::Beacon(9)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(9))),
             }
         )
         .is_err());
@@ -1503,7 +1503,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Exit(0),
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -1539,7 +1539,7 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
             'b',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Beacon(0),
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             }
         )
         .is_err());
@@ -1554,21 +1554,25 @@ fn engine_covers_commands_info_lines_spawning_and_all_game_over_reasons() {
         assert_eq!(p.info_command_string(), "Circle");
         p.delayed = Some(DelayedCommand {
             location: DelayLocation::Beacon(1),
+            offset: DelayOffset::At,
             action: HeadingCommand::Circle(CircleDir::Left),
         });
         assert_eq!(p.info_command_string(), "Circle L @ b1");
         p.delayed = Some(DelayedCommand {
             location: DelayLocation::Beacon(1),
+            offset: DelayOffset::At,
             action: HeadingCommand::Circle(CircleDir::Right),
         });
         assert_eq!(p.info_command_string(), "Circle @ b1");
         p.delayed = Some(DelayedCommand {
             location: DelayLocation::Beacon(1),
+            offset: DelayOffset::At,
             action: HeadingCommand::Maintain,
         });
         assert_eq!(p.info_command_string(), " @ b1");
         p.delayed = Some(DelayedCommand {
             location: DelayLocation::Airport(0),
+            offset: DelayOffset::At,
             action: HeadingCommand::Circle(CircleDir::Right),
         });
         assert_eq!(p.info_command_string(), "Circle @ a0");
@@ -1900,7 +1904,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::SOUTH,
-                    at: Some(DelayLocation::Beacon(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
                 },
             )
             .unwrap();
@@ -1924,7 +1928,7 @@ fn default_mode_auto_marks_unmarked_and_ignored_on_altitude_turn_and_circle_chan
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Right,
-                    at: Some(DelayLocation::Beacon(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
                 },
             )
             .unwrap();
@@ -2041,7 +2045,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::SOUTH,
-                    at: Some(DelayLocation::Beacon(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
                 },
             )
             .unwrap();
@@ -2052,7 +2056,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 PlaneCommand::TurnRelative {
                     clockwise: true,
                     steps: 2,
-                    at: Some(DelayLocation::Beacon(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
                 },
             )
             .unwrap();
@@ -2062,7 +2066,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::TurnTowards {
                     target: NavTarget::Exit(0),
-                    at: Some(DelayLocation::Beacon(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
                 },
             )
             .unwrap();
@@ -2072,7 +2076,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Right,
-                    at: Some(DelayLocation::Beacon(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
                 },
             )
             .unwrap();
@@ -2089,7 +2093,7 @@ fn default_mode_does_not_auto_mark_on_noops_delayed_or_errors() {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::SOUTH,
-                    at: Some(DelayLocation::Beacon(9)),
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(9))),
                 },
             )
             .is_err());
@@ -2119,7 +2123,7 @@ fn delayed_beacon_command_keeps_ignored_plane_ignored_on_execution() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -2729,7 +2733,7 @@ fn command_parser_supports_delayed_airport_commands() {
             PlaneCommand::TurnRelative {
                 clockwise: false,
                 steps: 1,
-                at: Some(DelayLocation::Airport(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
             }
         ))
     );
@@ -2740,7 +2744,7 @@ fn command_parser_supports_delayed_airport_commands() {
             PlaneCommand::TurnRelative {
                 clockwise: false,
                 steps: 1,
-                at: Some(DelayLocation::Airport(1)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(1))),
             }
         ))
     );
@@ -2750,7 +2754,7 @@ fn command_parser_supports_delayed_airport_commands() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
-                at: Some(DelayLocation::Airport(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
             }
         ))
     );
@@ -2760,7 +2764,7 @@ fn command_parser_supports_delayed_airport_commands() {
             'g',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Exit(4),
-                at: Some(DelayLocation::Airport(1)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(1))),
             }
         ))
     );
@@ -2770,7 +2774,7 @@ fn command_parser_supports_delayed_airport_commands() {
             'g',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Exit(4),
-                at: Some(DelayLocation::Airport(1)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(1))),
             }
         ))
     );
@@ -2780,7 +2784,7 @@ fn command_parser_supports_delayed_airport_commands() {
             'b',
             PlaneCommand::Circle {
                 dir: CircleDir::Left,
-                at: Some(DelayLocation::Airport(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
             }
         ))
     );
@@ -2790,7 +2794,7 @@ fn command_parser_supports_delayed_airport_commands() {
             'b',
             PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at: Some(DelayLocation::Airport(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
             }
         ))
     );
@@ -2801,7 +2805,7 @@ fn command_parser_supports_delayed_airport_commands() {
             PlaneCommand::TurnRelative {
                 clockwise: false,
                 steps: 2,
-                at: Some(DelayLocation::Airport(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
             }
         ))
     );
@@ -2833,7 +2837,7 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at: Some(DelayLocation::Airport(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
             },
         )
         .unwrap();
@@ -2876,7 +2880,7 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
             'a',
             PlaneCommand::Circle {
                 dir: CircleDir::Left,
-                at: Some(DelayLocation::Airport(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
             },
         )
         .unwrap();
@@ -2913,7 +2917,7 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
                 'a',
                 PlaneCommand::TurnTowards {
                     target: NavTarget::Airport(0),
-                    at: Some(DelayLocation::Airport(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
                 },
             )
             .unwrap_err()
@@ -2926,7 +2930,7 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
             'a',
             PlaneCommand::TurnTowards {
                 target: NavTarget::Airport(1),
-                at: Some(DelayLocation::Airport(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
             },
         )
         .unwrap();
@@ -2952,7 +2956,7 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::SOUTH,
-                    at: Some(DelayLocation::Airport(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
                 },
             )
             .unwrap_err()
@@ -2965,7 +2969,7 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::SOUTH,
-                    at: Some(DelayLocation::Airport(9)),
+                    at: Some(DelayTrigger::at(DelayLocation::Airport(9))),
                 },
             )
             .unwrap_err()
@@ -2980,7 +2984,7 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::SOUTH,
-                    at: Some(DelayLocation::Airport(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
                 },
             )
             .unwrap_err()
@@ -3004,7 +3008,7 @@ fn delayed_airport_command_executes_validates_and_matches_beacon_semantics() {
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::SOUTH,
-                at: Some(DelayLocation::Airport(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
             },
         )
         .unwrap_err()
@@ -3068,7 +3072,7 @@ fn delayed_airport_circle_enters_runway_aligned_holding_pattern_from_all_directi
                         'a',
                         PlaneCommand::Circle {
                             dir: circle_dir,
-                            at: Some(DelayLocation::Airport(0)),
+                            at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
                         },
                     )
                     .unwrap();
@@ -3137,7 +3141,7 @@ fn delayed_airport_circle_enters_runway_aligned_holding_pattern_from_all_directi
                             'a',
                             PlaneCommand::Circle {
                                 dir: circle_dir,
-                                at: Some(DelayLocation::Airport(0)),
+                                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
                             },
                         )
                         .unwrap();
@@ -3181,7 +3185,7 @@ fn delayed_airport_circle_enters_runway_aligned_holding_pattern_from_all_directi
                 'a',
                 PlaneCommand::Circle {
                     dir: CircleDir::Right,
-                    at: Some(DelayLocation::Airport(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
                 },
             )
             .unwrap_err()
@@ -3423,7 +3427,7 @@ fn auto_ignore_flag_auto_ignores_planes_on_safe_landing_and_holding_course() {
         'a',
         PlaneCommand::Circle {
             dir: CircleDir::Left,
-            at: Some(DelayLocation::Airport(0)),
+            at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
         },
     )
     .unwrap();
@@ -3465,7 +3469,7 @@ fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_del
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -3478,7 +3482,7 @@ fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_del
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -3520,7 +3524,7 @@ fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_del
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -3581,7 +3585,7 @@ fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_del
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -3623,7 +3627,7 @@ fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_del
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -3664,7 +3668,7 @@ fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_del
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -3703,7 +3707,7 @@ fn auto_ignore_flag_auto_ignores_delayed_safe_courses_and_unmarks_off_course_del
             'a',
             PlaneCommand::TurnTo {
                 dir: Direction::EAST,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             },
         )
         .unwrap();
@@ -3959,7 +3963,7 @@ fn auto_ignore_is_off_by_default_and_disabled_when_combined_with_classic_mode() 
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::EAST,
-                    at: Some(DelayLocation::Beacon(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
                 },
             )
             .unwrap();
@@ -3973,7 +3977,7 @@ fn auto_ignore_is_off_by_default_and_disabled_when_combined_with_classic_mode() 
                 'a',
                 PlaneCommand::TurnTo {
                     dir: Direction::WEST,
-                    at: Some(DelayLocation::Beacon(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
                 },
             )
             .unwrap();
@@ -4097,6 +4101,7 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
         heading_cmd: HeadingCommand::Maintain,
         delayed: Some(atc_rs::types::DelayedCommand {
             location: DelayLocation::Beacon(1),
+            offset: DelayOffset::At,
             action: HeadingCommand::TurnTo(Direction::NORTH),
         }),
         altitude: 5,
@@ -4115,6 +4120,7 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
         heading_cmd: HeadingCommand::Maintain,
         delayed: Some(atc_rs::types::DelayedCommand {
             location: DelayLocation::Beacon(0),
+            offset: DelayOffset::At,
             action: HeadingCommand::TurnTo(Direction::SOUTH),
         }),
         altitude: 7,
@@ -4185,4 +4191,316 @@ fn step_until_next_plane_matches_manual_stepping_and_respects_limits() {
         doomed.step_until_next_plane(FAST_FORWARD_MAX_TICKS),
         (0, FastForwardStop::GameOver)
     );
+}
+
+#[test]
+fn delayed_before_and_after_commands_execute_validate_and_integrate_with_modes() {
+    // Custom 14x12 map:
+    // - Exit 0 at (0, 5) E, Exit 1 at (13, 5) W, Exit 2 at (5, 0) S, Exit 3 at (7, 11) N
+    // - Beacon 0 at (6, 5), Beacon 1 at (1, 5) (1 cell east of Exit 0), Beacon 2 at (12, 5) (1 cell west of Exit 1)
+    // - Airport 0 at (6, 8) facing NORTH
+    let map_src = "\
+update = 5;
+newplane = 10;
+width = 14;
+height = 12;
+exit: (0 5 d) (13 5 a) (5 0 x) (7 11 w);
+beacon: (6 5) (1 5) (12 5);
+airport: (6 8 w);
+";
+    let map = parse_map("offset_test", map_src).unwrap();
+
+    let make_jet = |id: u8, pos: Coord, dir: Direction, alt: i32, dest: Destination| Plane {
+        id,
+        kind: PlaneKind::Jet,
+        status: PlaneStatus::Marked,
+        pos,
+        dir,
+        heading_cmd: HeadingCommand::Maintain,
+        delayed: None,
+        altitude: alt,
+        target_altitude: alt,
+        fuel: 40,
+        origin: Destination::Exit(0),
+        destination: dest,
+        on_ground: false,
+    };
+
+    // 1. Delayed turn 1 space BEFORE beacon #0 (6, 5) -> triggers at (5, 5), heading NORTH into Exit 2 (5, 0).
+    let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
+    state.airborne.push(make_jet(
+        0,
+        Coord::new(3, 5),
+        Direction::EAST,
+        9,
+        Destination::Exit(2),
+    ));
+    let (pl, cmd) = CommandInput::parse_str("atw@b0b").unwrap();
+    state.apply_command(pl, cmd).unwrap();
+    assert_eq!(
+        state.find_plane('a').unwrap().info_command_string(),
+        "0 @ b0-1"
+    );
+
+    state.step(); // (3,5) -> (4,5)
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(4, 5));
+    assert!(state.find_plane('a').unwrap().delayed.is_some());
+    state.step(); // (4,5) -> (5,5)
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(5, 5));
+    assert!(state.find_plane('a').unwrap().delayed.is_some());
+    state.step(); // triggers at (5,5), turns NORTH, moves to (5,4)
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(5, 4));
+    assert_eq!(state.find_plane('a').unwrap().dir, Direction::NORTH);
+    assert!(state.find_plane('a').unwrap().delayed.is_none());
+    for _ in 0..4 {
+        state.step();
+    }
+    assert!(!state.is_over());
+    assert_eq!(state.safe_planes, 1);
+
+    // 2. Delayed turn 1 space AFTER beacon #0 (6, 5) -> triggers at (7, 5), heading SOUTH into Exit 3 (7, 11).
+    let mut state = GameState::new_empty(map.clone(), Rng::from_seed(2));
+    state.airborne.push(make_jet(
+        0,
+        Coord::new(4, 5),
+        Direction::EAST,
+        9,
+        Destination::Exit(3),
+    ));
+    let (pl, cmd) = CommandInput::parse_str("atx@b0a").unwrap();
+    state.apply_command(pl, cmd).unwrap();
+    assert_eq!(
+        state.find_plane('a').unwrap().info_command_string(),
+        "180 @ b0+1"
+    );
+
+    for expected in [Coord::new(5, 5), Coord::new(6, 5), Coord::new(7, 5)] {
+        state.step();
+        assert_eq!(state.find_plane('a').unwrap().pos, expected);
+        assert!(state.find_plane('a').unwrap().delayed.is_some());
+    }
+    state.step(); // triggers at (7,5), turns SOUTH, moves to (7,6)
+    assert_eq!(state.find_plane('a').unwrap().pos, Coord::new(7, 6));
+    assert_eq!(state.find_plane('a').unwrap().dir, Direction::SOUTH);
+    assert!(state.find_plane('a').unwrap().delayed.is_none());
+
+    // 3. Diagonal flight path: plane flying NE toward beacon #0 (6, 5) from (3, 8).
+    // 1 before = (5, 6); 1 after = (7, 4).
+    let mut diag = GameState::new_empty(map.clone(), Rng::from_seed(3));
+    diag.airborne.push(make_jet(
+        0,
+        Coord::new(3, 8),
+        Direction::NORTH_EAST,
+        6,
+        Destination::Exit(1),
+    ));
+    let (pl, cmd) = CommandInput::parse_str("atd@b0b").unwrap();
+    diag.apply_command(pl, cmd).unwrap();
+    diag.step(); // (4, 7)
+    diag.step(); // (5, 6)
+    assert!(diag.find_plane('a').unwrap().delayed.is_some());
+    diag.step(); // triggers at (5, 6), turns EAST -> (6, 6)
+    assert_eq!(diag.find_plane('a').unwrap().pos, Coord::new(6, 6));
+    assert_eq!(diag.find_plane('a').unwrap().dir, Direction::EAST);
+
+    // 4. Delayed turn 1 before / 1 after airport #0 (6, 8).
+    let mut apt = GameState::new_empty(map.clone(), Rng::from_seed(4));
+    apt.airborne.push(make_jet(
+        0,
+        Coord::new(3, 8),
+        Direction::EAST,
+        5,
+        Destination::Exit(2),
+    ));
+    let (pl, cmd) = CommandInput::parse_str("atw@a0b").unwrap();
+    apt.apply_command(pl, cmd).unwrap();
+    assert_eq!(
+        apt.find_plane('a').unwrap().info_command_string(),
+        "0 @ a0-1"
+    );
+    apt.step(); // (4, 8)
+    apt.step(); // (5, 8)
+    apt.step(); // triggers at (5, 8), turns NORTH -> (5, 7)
+    assert_eq!(apt.find_plane('a').unwrap().pos, Coord::new(5, 7));
+    assert_eq!(apt.find_plane('a').unwrap().dir, Direction::NORTH);
+
+    // 5. Proximity edge cases:
+    // 5a. "Before" when already 1 cell before beacon #0 (at (5, 5)): accepted, triggers on next move.
+    let mut prox = GameState::new_empty(map.clone(), Rng::from_seed(5));
+    prox.airborne.push(make_jet(
+        0,
+        Coord::new(5, 5),
+        Direction::EAST,
+        5,
+        Destination::Exit(2),
+    ));
+    let (pl, cmd) = CommandInput::parse_str("atw@b0b").unwrap();
+    prox.apply_command(pl, cmd).unwrap();
+    prox.step();
+    assert_eq!(prox.find_plane('a').unwrap().pos, Coord::new(5, 4));
+    assert_eq!(prox.find_plane('a').unwrap().dir, Direction::NORTH);
+
+    // 5b. "Before" when already ON beacon #0 (at (6, 5)): rejected (trigger (5, 5) is behind).
+    prox.airborne[0].pos = Coord::new(6, 5);
+    prox.airborne[0].dir = Direction::EAST;
+    let err = prox
+        .apply_command('a', CommandInput::parse_str("atw@b0b").unwrap().1)
+        .unwrap_err();
+    assert_eq!(err.message, "Beacon is not in flight path");
+
+    // 5c. "After" when currently ON beacon #0 (at (6, 5)): accepted, triggers at (7, 5).
+    prox.apply_command('a', CommandInput::parse_str("atx@b0a").unwrap().1)
+        .unwrap();
+    prox.step(); // (6,5) -> (7,5)
+    assert_eq!(prox.find_plane('a').unwrap().pos, Coord::new(7, 5));
+    assert!(prox.find_plane('a').unwrap().delayed.is_some());
+    prox.step(); // triggers at (7,5) -> (7,6)
+    assert_eq!(prox.find_plane('a').unwrap().pos, Coord::new(7, 6));
+    assert_eq!(prox.find_plane('a').unwrap().dir, Direction::SOUTH);
+
+    // 5d. "After" when 1 cell past beacon #2 (12, 5) is on border (13, 5): rejected.
+    prox.airborne[0].pos = Coord::new(10, 5);
+    prox.airborne[0].dir = Direction::EAST;
+    let err = prox
+        .apply_command('a', CommandInput::parse_str("atw@b2a").unwrap().1)
+        .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Trigger cell after beacon is outside the arena"
+    );
+
+    // 5e. "Before" when plane just spawned on border exit (0, 5) and beacon #1 is at (1, 5):
+    // trigger cell is (0, 5) on the border -> rejected.
+    prox.airborne[0].pos = Coord::new(0, 5);
+    prox.airborne[0].dir = Direction::EAST;
+    let err = prox
+        .apply_command('a', CommandInput::parse_str("atw@b1b").unwrap().1)
+        .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Trigger cell before beacon is outside the arena"
+    );
+
+    // 6. TurnTowards computes direction from the shifted trigger cell.
+    // From (5, 5) (1 before beacon #0 at (6, 5)), Exit #2 at (5, 0) is due NORTH (0°).
+    // From (6, 5) itself, Exit #2 would be slightly NW instead.
+    let mut tt_state = GameState::new_empty(map.clone(), Rng::from_seed(6));
+    tt_state.airborne.push(make_jet(
+        0,
+        Coord::new(2, 5),
+        Direction::EAST,
+        9,
+        Destination::Exit(2),
+    ));
+    let (pl, cmd) = CommandInput::parse_str("atte2@b0b").unwrap();
+    tt_state.apply_command(pl, cmd).unwrap();
+    assert_eq!(
+        tt_state.find_plane('a').unwrap().delayed.unwrap().action,
+        HeadingCommand::TurnTo(Direction::NORTH)
+    );
+
+    // 7. Delayed beacon circle with before/after triggers at shifted cell and formats info line.
+    let mut circ = GameState::new_empty(map.clone(), Rng::from_seed(7));
+    circ.airborne.push(make_jet(
+        0,
+        Coord::new(3, 5),
+        Direction::EAST,
+        5,
+        Destination::Exit(1),
+    ));
+    let (pl, cmd) = CommandInput::parse_str("acl@b0b").unwrap();
+    circ.apply_command(pl, cmd).unwrap();
+    assert_eq!(
+        circ.find_plane('a').unwrap().info_command_string(),
+        "Circle L @ b0-1"
+    );
+    circ.step(); // (4, 5)
+    circ.step(); // (5, 5)
+    circ.step(); // triggers left circle at (5, 5), turns NORTH -> (5, 4)
+    assert_eq!(circ.find_plane('a').unwrap().pos, Coord::new(5, 4));
+    assert_eq!(circ.find_plane('a').unwrap().dir, Direction::NORTH);
+    assert_eq!(
+        circ.find_plane('a').unwrap().heading_cmd,
+        HeadingCommand::Circle(CircleDir::Left)
+    );
+
+    // 8. Restrictions: classic mode and delayed airport circles reject before/after offsets.
+    let mut classic = GameState::new_empty(map.clone(), Rng::from_seed(8)).with_classic_mode(true);
+    classic.airborne.push(make_jet(
+        0,
+        Coord::new(3, 5),
+        Direction::EAST,
+        5,
+        Destination::Exit(2),
+    ));
+    let err = classic
+        .apply_command(
+            'a',
+            PlaneCommand::TurnTo {
+                dir: Direction::NORTH,
+                at: Some(DelayTrigger::before(DelayLocation::Beacon(0))),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Before/after delayed commands are disabled in classic mode"
+    );
+
+    let mut apt_circ = GameState::new_empty(map.clone(), Rng::from_seed(9));
+    apt_circ.airborne.push(make_jet(
+        0,
+        Coord::new(3, 8),
+        Direction::EAST,
+        5,
+        Destination::Airport(0),
+    ));
+    for offset in [DelayOffset::Before, DelayOffset::After] {
+        let err = apt_circ
+            .apply_command(
+                'a',
+                PlaneCommand::Circle {
+                    dir: CircleDir::Right,
+                    at: Some(DelayTrigger::new(DelayLocation::Airport(0), offset)),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.message,
+            "Before/after offset is not supported for delayed airport circles"
+        );
+    }
+
+    // 9. Auto-ignore (-i) and fast-forward (>) integrate with before/after delayed commands.
+    let mut auto = GameState::new_empty(map, Rng::from_seed(10)).with_auto_ignore(true);
+    // Safe course via 1-before turn into Exit 2 (5, 0) at alt 9 -> auto-ignored.
+    auto.airborne.push(make_jet(
+        0,
+        Coord::new(3, 5),
+        Direction::EAST,
+        9,
+        Destination::Exit(2),
+    ));
+    auto.apply_command('a', CommandInput::parse_str("atw@b0b").unwrap().1)
+        .unwrap();
+    assert_eq!(auto.find_plane('a').unwrap().status, PlaneStatus::Ignored);
+
+    // Off-course 1-before turn (alt 5 != 9) -> auto-unmarked, and > fast-forward stops when triggered at (5, 5).
+    auto.airborne.clear();
+    auto.airborne.push(make_jet(
+        0,
+        Coord::new(3, 5),
+        Direction::EAST,
+        5,
+        Destination::Exit(2),
+    ));
+    auto.apply_command('a', CommandInput::parse_str("atw@b0b").unwrap().1)
+        .unwrap();
+    assert_eq!(auto.find_plane('a').unwrap().status, PlaneStatus::Unmarked);
+    // Tick 1: (3,5)->(4,5), Tick 2: (4,5)->(5,5), Tick 3: triggers at (5,5) and re-marks!
+    let (ticks, stop) = auto.step_until_next_plane(FAST_FORWARD_MAX_TICKS);
+    assert_eq!(ticks, 3);
+    assert_eq!(stop, FastForwardStop::Marked('a'));
+    assert_eq!(auto.find_plane('a').unwrap().pos, Coord::new(5, 4));
+    assert_eq!(auto.find_plane('a').unwrap().status, PlaneStatus::Marked);
 }

@@ -11,7 +11,7 @@ A faithful Rust port of the classic BSD Games **Air Traffic Controller (`atc`)**
   - Jets (`a`–`z`) move every tick; Prop planes (`A`–`Z`) move every other tick.
   - Max 90° turn rate per movement, 1000 ft altitude step per movement, fuel tracking with low-fuel `*` alerts, 3D collision detection, airport takeoffs & directional landings, and 9000 ft exit clearances.
 - **Classic interactive single-key command completion**:
-  - Supports all immediate (`a`, `ac`/`a+`, `ad`/`a-`, `m`, `i`, `u`) and delayable (`c`, `cl`, `cr`, `t<dir>`, `tl`/`t-`, `tr`/`t+`, `tL`, `tR`, `tt[abe*]`) commands plus delayed commands at beacons (`abN` / `@bN`) and, outside `-c` classic mode, airports (`aaN` / `@aN`).
+  - Supports all immediate (`a`, `ac`/`a+`, `ad`/`a-`, `m`, `i`, `u`) and delayable (`c`, `cl`, `cr`, `t<dir>`, `tl`/`t-`, `tr`/`t+`, `tL`, `tR`, `tt[abe*]`) commands plus delayed commands at beacons (`abN` / `@bN`) and, outside `-c` classic mode, airports (`aaN` / `@aN`) with optional `b`/`a` modifiers to trigger 1 space before or 1 space after (except delayed airport circles).
   - Live `?` context-sensitive help, token-level `Backspace`, empty `Enter` / mid-command `.` fast-forward, empty-prompt `>` fast-forward to the next arriving plane (unless `-c`), and `Ctrl-L` redraw.
 - **Earned live beacons**: Earn beacon credits on an exponential curve (`3, 9, 21, 45, ...` safe planes), then press `*` or `Tab` to place new beacons live on the radar with arrow/`hjkl` keys or mouse click (up to 10 total beacons `*0`–`*9`). High scores from runs with placed beacons are tagged (e.g., `default+2b`).
 - **Auto-marking on new flight commands**: In default mode, unmarked and ignored planes automatically re-mark when given a non-delayed altitude, turn, or circle command that changes their flight plan (delayed `@bN`/`@aN` commands do not auto-mark).
@@ -60,7 +60,7 @@ All commands begin with a plane letter (`a`–`z`, case-insensitive).
 | `tL` / `tR` | Hard left / hard right (90°) |
 | `tt[abe*]<n>` | Turn towards airport / beacon / exit `#n` |
 | `c` / `cl` / `cr` | Circle (clockwise by default, or left/right) |
-| `a[b*a]<n>` / `@[b*a]<n>` | Append to any turn/circle to execute upon reaching beacon `#n` (or airport `#n`, unless `-c`; circles at airports enter a left/right holding pattern lined up with the runway) |
+| `a[b*a]<n>[ba]` / `@[b*a]<n>[ba]` | Append to any turn/circle to execute upon reaching beacon `#n` (or airport `#n`, unless `-c`; circles at airports enter a left/right holding pattern lined up with the runway). Outside `-c`, append `b` (1 space before) or `a` (1 space after) after the digit to shift the trigger cell by ±1 space along the flight path (not supported for delayed airport circles) |
 | `m` / `i` / `u` | Mark / Ignore / Unmark plane (auto-marks on new altitude/turn/circle unless `-c`; with `-i`, also auto-ignores safe exit/landing courses and auto-unmarks off-course delays) |
 | `*` / `Tab` (empty) | Enter live beacon-placement mode (arrows/`hjkl`/click, `Enter` place, `Esc` cancel) |
 | `?` | Show valid next keys |

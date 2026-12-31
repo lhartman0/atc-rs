@@ -250,9 +250,111 @@ impl fmt::Display for DelayLocation {
     }
 }
 
-/// A maneuver queued to trigger when the plane passes over a beacon or airport.
+/// Offset along the plane's flight path relative to a delayed beacon or airport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DelayOffset {
+    /// One grid cell before reaching the beacon or airport (`-1`).
+    Before,
+    /// Directly over the beacon or airport (`0`).
+    #[default]
+    At,
+    /// One grid cell after passing the beacon or airport (`+1`).
+    After,
+}
+
+impl DelayOffset {
+    /// Signed step offset (`-1`, `0`, or `+1`) along the plane's flight heading.
+    pub const fn steps(self) -> i32 {
+        match self {
+            Self::Before => -1,
+            Self::At => 0,
+            Self::After => 1,
+        }
+    }
+
+    /// Shift `anchor` by this offset along `dir`.
+    pub const fn apply(self, anchor: Coord, dir: Direction) -> Coord {
+        let step = self.steps();
+        if step == 0 {
+            anchor
+        } else {
+            let (dx, dy) = dir.delta();
+            Coord::new(anchor.x + step * dx, anchor.y + step * dy)
+        }
+    }
+
+    /// Compact suffix for info-panel formatting (`"-1"`, `""`, or `"+1"`).
+    pub const fn info_suffix(self) -> &'static str {
+        match self {
+            Self::Before => "-1",
+            Self::At => "",
+            Self::After => "+1",
+        }
+    }
+}
+
+/// Location and optional ±1-cell flight-path offset at which a delayed maneuver triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DelayTrigger {
+    pub location: DelayLocation,
+    pub offset: DelayOffset,
+}
+
+impl DelayTrigger {
+    pub const fn new(location: DelayLocation, offset: DelayOffset) -> Self {
+        Self { location, offset }
+    }
+
+    pub const fn at(location: DelayLocation) -> Self {
+        Self::new(location, DelayOffset::At)
+    }
+
+    pub const fn before(location: DelayLocation) -> Self {
+        Self::new(location, DelayOffset::Before)
+    }
+
+    pub const fn after(location: DelayLocation) -> Self {
+        Self::new(location, DelayOffset::After)
+    }
+
+    pub const fn with_offset(self, offset: DelayOffset) -> Self {
+        Self {
+            location: self.location,
+            offset,
+        }
+    }
+
+    pub const fn to_nav_target(self) -> NavTarget {
+        self.location.to_nav_target()
+    }
+
+    pub const fn trigger_pos(self, anchor: Coord, dir: Direction) -> Coord {
+        self.offset.apply(anchor, dir)
+    }
+}
+
+impl From<DelayLocation> for DelayTrigger {
+    fn from(location: DelayLocation) -> Self {
+        Self::at(location)
+    }
+}
+
+impl fmt::Display for DelayTrigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.location, self.offset.info_suffix())
+    }
+}
+
+/// A maneuver queued to trigger when the plane passes over (or 1 space before/after) a beacon or airport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelayedCommand {
     pub location: DelayLocation,
+    pub offset: DelayOffset,
     pub action: HeadingCommand,
+}
+
+impl DelayedCommand {
+    pub const fn trigger(&self) -> DelayTrigger {
+        DelayTrigger::new(self.location, self.offset)
+    }
 }
