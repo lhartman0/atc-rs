@@ -293,16 +293,20 @@ impl DelayOffset {
     }
 }
 
-/// Location and optional ±1-cell flight-path offset at which a delayed maneuver triggers.
+/// Trigger condition at which a delayed maneuver executes: either upon reaching (or 1 space
+/// before/after) a beacon or airport along the flight path, or after `n` game clock ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DelayTrigger {
-    pub location: DelayLocation,
-    pub offset: DelayOffset,
+pub enum DelayTrigger {
+    Location {
+        location: DelayLocation,
+        offset: DelayOffset,
+    },
+    AfterTicks(u32),
 }
 
 impl DelayTrigger {
     pub const fn new(location: DelayLocation, offset: DelayOffset) -> Self {
-        Self { location, offset }
+        Self::Location { location, offset }
     }
 
     pub const fn at(location: DelayLocation) -> Self {
@@ -317,19 +321,36 @@ impl DelayTrigger {
         Self::new(location, DelayOffset::After)
     }
 
+    pub const fn after_ticks(ticks: u32) -> Self {
+        Self::AfterTicks(ticks)
+    }
+
     pub const fn with_offset(self, offset: DelayOffset) -> Self {
-        Self {
-            location: self.location,
-            offset,
+        match self {
+            Self::Location { location, .. } => Self::Location { location, offset },
+            Self::AfterTicks(ticks) => Self::AfterTicks(ticks),
         }
     }
 
-    pub const fn to_nav_target(self) -> NavTarget {
-        self.location.to_nav_target()
+    pub const fn location_and_offset(self) -> Option<(DelayLocation, DelayOffset)> {
+        match self {
+            Self::Location { location, offset } => Some((location, offset)),
+            Self::AfterTicks(_) => None,
+        }
     }
 
-    pub const fn trigger_pos(self, anchor: Coord, dir: Direction) -> Coord {
-        self.offset.apply(anchor, dir)
+    pub const fn to_nav_target(self) -> Option<NavTarget> {
+        match self {
+            Self::Location { location, .. } => Some(location.to_nav_target()),
+            Self::AfterTicks(_) => None,
+        }
+    }
+
+    pub const fn trigger_pos(self, anchor: Coord, dir: Direction) -> Option<Coord> {
+        match self {
+            Self::Location { offset, .. } => Some(offset.apply(anchor, dir)),
+            Self::AfterTicks(_) => None,
+        }
     }
 }
 
@@ -341,20 +362,66 @@ impl From<DelayLocation> for DelayTrigger {
 
 impl fmt::Display for DelayTrigger {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}{}", self.location, self.offset.info_suffix())
+        match self {
+            Self::Location { location, offset } => {
+                write!(f, "{}{}", location, offset.info_suffix())
+            }
+            Self::AfterTicks(ticks) => write!(f, "{}t", ticks),
+        }
     }
 }
 
-/// A maneuver queued to trigger when the plane passes over (or 1 space before/after) a beacon or airport.
+/// A heading maneuver queued to trigger at a beacon/airport or after `n` clock ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelayedCommand {
-    pub location: DelayLocation,
-    pub offset: DelayOffset,
+    pub trigger: DelayTrigger,
     pub action: HeadingCommand,
 }
 
 impl DelayedCommand {
     pub const fn trigger(&self) -> DelayTrigger {
-        DelayTrigger::new(self.location, self.offset)
+        self.trigger
     }
+}
+
+/// Altitude adjustment queued to trigger via a delayed command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AltitudeAction {
+    Set(i32),
+    Climb(i32),
+    Descend(i32),
+}
+
+impl AltitudeAction {
+    /// Compact label for info-panel formatting (`a0`, `a+2`, `a-3`).
+    pub fn short_label(self) -> String {
+        match self {
+            Self::Set(alt) => format!("a{}", alt),
+            Self::Climb(delta) => format!("a+{}", delta),
+            Self::Descend(delta) => format!("a-{}", delta),
+        }
+    }
+}
+
+/// An altitude maneuver (or ground takeoff clearance) queued to trigger at a beacon/airport or
+/// after `n` game clock ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelayedAltitude {
+    pub trigger: DelayTrigger,
+    pub action: AltitudeAction,
+}
+
+/// Grid cell and altitude transition where a delayed airborne altitude command activates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelayedAltitudeStart {
+    pub pos: Coord,
+    pub current_alt: i32,
+    pub target_alt: i32,
+}
+
+/// Grid cell and final altitude where a non-landing airborne altitude change completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AltitudeLevelOff {
+    pub pos: Coord,
+    pub altitude: i32,
 }

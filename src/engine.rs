@@ -3,8 +3,9 @@ use std::fmt;
 use crate::map::{AirspaceMap, Beacon, MAX_OBJECTS};
 use crate::rng::Rng;
 use crate::types::{
-    AirportCircleEntry, CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger, DelayedCommand,
-    Destination, Direction, HeadingCommand, NavTarget, PlaneKind, PlaneStatus, MAX_DIR,
+    AirportCircleEntry, AltitudeAction, AltitudeLevelOff, CircleDir, Coord, DelayLocation,
+    DelayOffset, DelayTrigger, DelayedAltitude, DelayedAltitudeStart, DelayedCommand, Destination,
+    Direction, HeadingCommand, NavTarget, PlaneKind, PlaneStatus, MAX_DIR,
 };
 
 pub const MAX_ALTITUDE: i32 = 9;
@@ -68,6 +69,7 @@ pub struct Plane {
     pub dir: Direction,
     pub heading_cmd: HeadingCommand,
     pub delayed: Option<DelayedCommand>,
+    pub delayed_altitude: Option<DelayedAltitude>,
     pub altitude: i32,
     pub target_altitude: i32,
     pub fuel: i32,
@@ -102,7 +104,7 @@ impl Plane {
             return format!("Holding @ {}", self.origin);
         }
 
-        if let Some(delayed) = self.delayed {
+        let heading_part = if let Some(delayed) = self.delayed {
             let act = match delayed.action {
                 HeadingCommand::Circle(CircleDir::Left)
                 | HeadingCommand::EnterCircle {
@@ -117,22 +119,33 @@ impl Plane {
                 HeadingCommand::TurnTo(d) => format!("{}", d.degrees()),
                 HeadingCommand::Maintain => String::new(),
             };
-            return format!("{} @ {}", act, delayed.trigger());
-        }
+            Some(format!("{} @ {}", act, delayed.trigger()))
+        } else {
+            match self.heading_cmd {
+                HeadingCommand::Circle(CircleDir::Left)
+                | HeadingCommand::EnterCircle {
+                    circle_dir: CircleDir::Left,
+                    ..
+                } => Some("Circle L".to_string()),
+                HeadingCommand::Circle(CircleDir::Right)
+                | HeadingCommand::EnterCircle {
+                    circle_dir: CircleDir::Right,
+                    ..
+                } => Some("Circle".to_string()),
+                HeadingCommand::TurnTo(d) => Some(format!("{}", d.degrees())),
+                HeadingCommand::Maintain => None,
+            }
+        };
 
-        match self.heading_cmd {
-            HeadingCommand::Circle(CircleDir::Left)
-            | HeadingCommand::EnterCircle {
-                circle_dir: CircleDir::Left,
-                ..
-            } => "Circle L".to_string(),
-            HeadingCommand::Circle(CircleDir::Right)
-            | HeadingCommand::EnterCircle {
-                circle_dir: CircleDir::Right,
-                ..
-            } => "Circle".to_string(),
-            HeadingCommand::TurnTo(d) => format!("{}", d.degrees()),
-            HeadingCommand::Maintain => {
+        let alt_part = self
+            .delayed_altitude
+            .map(|da| format!("{} @ {}", da.action.short_label(), da.trigger));
+
+        match (heading_part, alt_part) {
+            (Some(h), Some(a)) => format!("{}, {}", h, a),
+            (Some(h), None) => h,
+            (None, Some(a)) => a,
+            (None, None) => {
                 if self.status == PlaneStatus::Marked {
                     String::new()
                 } else {
@@ -246,6 +259,10 @@ pub enum PlaneCommand {
     SetAltitude(i32),
     Climb(i32),
     Descend(i32),
+    DelayedAltitude {
+        action: AltitudeAction,
+        trigger: DelayTrigger,
+    },
     Mark,
     Ignore,
     Unmark,
@@ -269,9 +286,10 @@ pub enum PlaneCommand {
 }
 
 impl PlaneCommand {
-    /// Return the delayed trigger location and offset attached to this command, if any.
+    /// Return the delayed trigger attached to this command, if any.
     pub const fn delay_trigger(&self) -> Option<DelayTrigger> {
         match *self {
+            Self::DelayedAltitude { trigger, .. } => Some(trigger),
             Self::Circle { at, .. }
             | Self::TurnTo { at, .. }
             | Self::TurnRelative { at, .. }
@@ -626,6 +644,7 @@ impl GameState {
                     dir: exit.dir,
                     heading_cmd: HeadingCommand::Maintain,
                     delayed: None,
+                    delayed_altitude: None,
                     altitude: ENTRY_ALTITUDE,
                     target_altitude: ENTRY_ALTITUDE,
                     fuel,
@@ -644,6 +663,7 @@ impl GameState {
                     dir: airport.dir,
                     heading_cmd: HeadingCommand::Maintain,
                     delayed: None,
+                    delayed_altitude: None,
                     altitude: 0,
                     target_altitude: 0,
                     fuel,
@@ -738,14 +758,73 @@ impl GameState {
         })
     }
 
-    /// Simulate one movement step for `plane` against `map`, mutating `plane` in place.
-    fn advance_plane_one_move(map: &AirspaceMap, plane: &mut Plane) -> PlaneStepOutcome {
-        // Consume fuel.
-        plane.fuel -= 1;
-        if plane.fuel < 0 {
-            return PlaneStepOutcome::Failed(GameOverReason::OutOfFuel {
-                plane: plane.letter(),
-            });
+    fn apply_altitude_action(plane: &mut Plane, action: AltitudeAction) {
+        let next = match action {
+            AltitudeAction::Set(alt) => alt,
+            AltitudeAction::Climb(delta) => plane.altitude + delta,
+            AltitudeAction::Descend(delta) => plane.altitude - delta,
+        };
+        plane.target_altitude = next.clamp(0, MAX_ALTITUDE);
+    }
+
+    /// Decrement any tick-based delayed heading/altitude counters on `plane` at the end of a clock
+    /// tick, activating them once their countdown reaches zero.
+    fn advance_plane_tick_delays(plane: &mut Plane) {
+        if let Some(delayed) = plane.delayed.as_mut() {
+            if let DelayTrigger::AfterTicks(rem) = delayed.trigger {
+                if rem <= 1 {
+                    let action = delayed.action;
+                    plane.heading_cmd = action;
+                    plane.delayed = None;
+                    if plane.status == PlaneStatus::Unmarked {
+                        plane.status = PlaneStatus::Marked;
+                    }
+                } else {
+                    delayed.trigger = DelayTrigger::AfterTicks(rem - 1);
+                }
+            }
+        }
+        if let Some(da) = plane.delayed_altitude.as_mut() {
+            if let DelayTrigger::AfterTicks(rem) = da.trigger {
+                if rem <= 1 {
+                    let action = da.action;
+                    Self::apply_altitude_action(plane, action);
+                    plane.delayed_altitude = None;
+                    if !plane.on_ground && plane.status == PlaneStatus::Unmarked {
+                        plane.status = PlaneStatus::Marked;
+                    }
+                } else {
+                    da.trigger = DelayTrigger::AfterTicks(rem - 1);
+                }
+            }
+        }
+    }
+
+    /// Advance altitude, location-based delayed triggers, heading, and position for one movement
+    /// step (without fuel consumption or crash/exit outcome checks).
+    fn advance_plane_kinematics(map: &AirspaceMap, plane: &mut Plane) {
+        // Trigger location-based delayed altitude command before this move's altitude step so
+        // e.g. `aa0@b0` at altitude 3 on a beacon 3 cells from an airport touches down cleanly.
+        if let Some(da) = plane.delayed_altitude {
+            if let DelayTrigger::Location { location, offset } = da.trigger {
+                let matched = match location {
+                    DelayLocation::Beacon(idx) => map
+                        .beacons
+                        .get(idx)
+                        .is_some_and(|b| offset.apply(b.pos, plane.dir) == plane.pos),
+                    DelayLocation::Airport(idx) => map
+                        .airports
+                        .get(idx)
+                        .is_some_and(|a| offset.apply(a.pos, plane.dir) == plane.pos),
+                };
+                if matched {
+                    Self::apply_altitude_action(plane, da.action);
+                    plane.delayed_altitude = None;
+                    if plane.status == PlaneStatus::Unmarked {
+                        plane.status = PlaneStatus::Marked;
+                    }
+                }
+            }
         }
 
         // Change altitude by at most 1000 feet per movement.
@@ -755,37 +834,40 @@ impl GameState {
             plane.altitude -= 1;
         }
 
-        // Trigger delayed command when reaching its trigger cell (over, 1 before, or 1 after
-        // the beacon/airport, or at the holding-pattern entry cell for delayed airport circles).
+        // Trigger location-based delayed heading command when reaching its trigger cell (over, 1
+        // before, or 1 after the beacon/airport, or at the holding-pattern entry cell for delayed
+        // airport circles).
         if let Some(delayed) = plane.delayed {
-            let triggered = match (delayed.location, delayed.offset, delayed.action) {
-                (
-                    DelayLocation::Airport(idx),
-                    DelayOffset::At,
-                    HeadingCommand::Circle(circle_dir),
-                ) => Self::airport_circle_entry_for_map(map, idx, plane.dir, circle_dir)
-                    .filter(|entry| entry.trigger_pos == plane.pos)
-                    .map(|entry| HeadingCommand::EnterCircle {
-                        dir: entry.entry_dir,
-                        steps: entry.entry_steps,
-                        circle_dir,
-                    }),
-                (DelayLocation::Beacon(idx), offset, action) => map
-                    .beacons
-                    .get(idx)
-                    .filter(|b| offset.apply(b.pos, plane.dir) == plane.pos)
-                    .map(|_| action),
-                (DelayLocation::Airport(idx), offset, action) => map
-                    .airports
-                    .get(idx)
-                    .filter(|a| offset.apply(a.pos, plane.dir) == plane.pos)
-                    .map(|_| action),
-            };
-            if let Some(next_cmd) = triggered {
-                plane.heading_cmd = next_cmd;
-                plane.delayed = None;
-                if plane.status == PlaneStatus::Unmarked {
-                    plane.status = PlaneStatus::Marked;
+            if let DelayTrigger::Location { location, offset } = delayed.trigger {
+                let triggered = match (location, offset, delayed.action) {
+                    (
+                        DelayLocation::Airport(idx),
+                        DelayOffset::At,
+                        HeadingCommand::Circle(circle_dir),
+                    ) => Self::airport_circle_entry_for_map(map, idx, plane.dir, circle_dir)
+                        .filter(|entry| entry.trigger_pos == plane.pos)
+                        .map(|entry| HeadingCommand::EnterCircle {
+                            dir: entry.entry_dir,
+                            steps: entry.entry_steps,
+                            circle_dir,
+                        }),
+                    (DelayLocation::Beacon(idx), offset, action) => map
+                        .beacons
+                        .get(idx)
+                        .filter(|b| offset.apply(b.pos, plane.dir) == plane.pos)
+                        .map(|_| action),
+                    (DelayLocation::Airport(idx), offset, action) => map
+                        .airports
+                        .get(idx)
+                        .filter(|a| offset.apply(a.pos, plane.dir) == plane.pos)
+                        .map(|_| action),
+                };
+                if let Some(next_cmd) = triggered {
+                    plane.heading_cmd = next_cmd;
+                    plane.delayed = None;
+                    if plane.status == PlaneStatus::Unmarked {
+                        plane.status = PlaneStatus::Marked;
+                    }
                 }
             }
         }
@@ -827,6 +909,19 @@ impl GameState {
         let (dx, dy) = plane.dir.delta();
         plane.pos.x += dx;
         plane.pos.y += dy;
+    }
+
+    /// Simulate one movement step for `plane` against `map`, mutating `plane` in place.
+    fn advance_plane_one_move(map: &AirspaceMap, plane: &mut Plane) -> PlaneStepOutcome {
+        // Consume fuel.
+        plane.fuel -= 1;
+        if plane.fuel < 0 {
+            return PlaneStepOutcome::Failed(GameOverReason::OutOfFuel {
+                plane: plane.letter(),
+            });
+        }
+
+        Self::advance_plane_kinematics(map, plane);
 
         // Check landing / ground crash.
         if plane.altitude == 0 {
@@ -879,22 +974,321 @@ impl GameState {
         PlaneStepOutcome::InFlight
     }
 
+    /// Deterministically project `plane` forward by `ticks` game clock ticks from `self.clock`,
+    /// respecting Jet vs Prop movement parity, queued delays, and altitude changes (without
+    /// aborting on border exits, touchdown, or fuel exhaustion). Returns the projected `Plane`
+    /// state and the number of movement steps taken during those `ticks` clock ticks.
+    pub fn project_plane_after_ticks(&self, plane: &Plane, ticks: u32) -> (Plane, usize) {
+        let mut sim = plane.clone();
+        let mut moves = 0usize;
+        for t in 1..=ticks {
+            let sim_clock = self.clock.saturating_add(t);
+            if sim.on_ground && sim.target_altitude > 0 {
+                sim.on_ground = false;
+            }
+            if !sim.on_ground {
+                let should_move = match sim.kind {
+                    PlaneKind::Jet => true,
+                    PlaneKind::Prop => sim_clock.is_multiple_of(2),
+                };
+                if should_move {
+                    Self::advance_plane_kinematics(&self.map, &mut sim);
+                    sim.altitude = sim.altitude.clamp(0, MAX_ALTITUDE);
+                    moves += 1;
+                }
+            }
+            Self::advance_plane_tick_delays(&mut sim);
+        }
+        (sim, moves)
+    }
+
+    /// Return the exact number of movement steps until `plane` reaches altitude 0 along its
+    /// deterministic flight plan (including immediate or delayed heading/altitude commands and
+    /// Jet/Prop clock parity), or `None` if it does not descend to altitude 0.
+    pub fn simulate_touchdown_steps(&self, plane: &Plane) -> Option<usize> {
+        if plane.on_ground || plane.altitude <= 0 {
+            return None;
+        }
+        let mut sim = plane.clone();
+        if sim.delayed_altitude.is_none() {
+            return if sim.target_altitude == 0 {
+                Some(sim.altitude as usize)
+            } else {
+                None
+            };
+        }
+        let mut moves = 0usize;
+        let mut sim_clock = self.clock;
+        // Upper bound covering up to MAX_DELAY_TICKS (999) + descent moves for props.
+        const MAX_PREVIEW_TICKS: u32 = 2048;
+        for _ in 0..MAX_PREVIEW_TICKS {
+            sim_clock = sim_clock.saturating_add(1);
+            let should_move = match sim.kind {
+                PlaneKind::Jet => true,
+                PlaneKind::Prop => sim_clock.is_multiple_of(2),
+            };
+            if should_move {
+                Self::advance_plane_kinematics(&self.map, &mut sim);
+                moves += 1;
+                if sim.altitude <= 0 {
+                    return Some(moves);
+                }
+                if !self.map.is_inside_strict(sim.pos)
+                    && sim.target_altitude > 0
+                    && matches!(
+                        sim.delayed_altitude,
+                        None | Some(DelayedAltitude {
+                            trigger: DelayTrigger::Location { .. },
+                            ..
+                        })
+                    )
+                {
+                    return None;
+                }
+            }
+            Self::advance_plane_tick_delays(&mut sim);
+            if sim.delayed_altitude.is_none() && sim.target_altitude > 0 {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Validate that a location-delayed altitude trigger (`@bN[ba]` / `@aN[ba]`) lies along
+    /// `plane`'s planned trajectory and strictly inside the arena. Returns the trigger cell and
+    /// the plane's projected altitude upon reaching it.
+    fn validate_delayed_altitude_location(
+        &self,
+        plane: &Plane,
+        location: DelayLocation,
+        offset: DelayOffset,
+    ) -> Result<(Coord, i32), CommandError> {
+        let anchor_pos = self.resolve_nav_target(location.to_nav_target())?;
+        let label = match location {
+            DelayLocation::Beacon(_) => "Beacon",
+            DelayLocation::Airport(_) => "Airport",
+        };
+        let rel = match offset {
+            DelayOffset::Before => "before",
+            DelayOffset::At => "at",
+            DelayOffset::After => "after",
+        };
+        let outside_err = || {
+            CommandError::new(format!(
+                "Trigger cell {} {} is outside the arena",
+                rel,
+                label.to_ascii_lowercase()
+            ))
+        };
+
+        let mut sim = plane.clone();
+        sim.delayed_altitude = None;
+
+        // Check immediate step-0 match for `Before` (plane is already 1 cell before the anchor).
+        if offset == DelayOffset::Before && sim.dir.is_in_flight_path(sim.pos, anchor_pos) {
+            let trigger_pos = offset.apply(anchor_pos, sim.dir);
+            if !self.map.is_inside_strict(trigger_pos) {
+                return Err(outside_err());
+            }
+            if sim.pos == trigger_pos {
+                return Ok((trigger_pos, sim.altitude));
+            }
+        }
+
+        let max_moves = ((self.map.width + self.map.height) as usize)
+            .saturating_mul(2)
+            .max(64);
+        let mut moves = 0usize;
+        let mut sim_clock = self.clock;
+        let mut visited_anchor = sim.pos == anchor_pos;
+
+        while moves < max_moves {
+            sim_clock = sim_clock.saturating_add(1);
+            let should_move = match sim.kind {
+                PlaneKind::Jet => true,
+                PlaneKind::Prop => sim_clock.is_multiple_of(2),
+            };
+            if should_move {
+                Self::advance_plane_kinematics(&self.map, &mut sim);
+                sim.altitude = sim.altitude.clamp(0, MAX_ALTITUDE);
+                moves += 1;
+
+                if sim.pos == anchor_pos {
+                    visited_anchor = true;
+                    if offset == DelayOffset::At {
+                        if !self.map.is_inside_strict(sim.pos) {
+                            return Err(outside_err());
+                        }
+                        return Ok((sim.pos, sim.altitude));
+                    }
+                } else if ((offset == DelayOffset::Before)
+                    || (offset == DelayOffset::After && visited_anchor))
+                    && offset.apply(anchor_pos, sim.dir) == sim.pos
+                {
+                    if !self.map.is_inside_strict(sim.pos) {
+                        return Err(outside_err());
+                    }
+                    return Ok((sim.pos, sim.altitude));
+                }
+
+                if !self.map.is_inside_strict(sim.pos) {
+                    break;
+                }
+            }
+            Self::advance_plane_tick_delays(&mut sim);
+        }
+
+        Err(CommandError::new(format!(
+            "{} is not in flight path",
+            label
+        )))
+    }
+
+    /// Compute the grid cell and altitude transition where a delayed airborne altitude command
+    /// (`da`) will activate along `plane`'s deterministic flight plan, or `None` if `plane` is on
+    /// the ground, the trigger is invalid/out-of-bounds, or the resulting altitude is out of range.
+    pub fn project_delayed_altitude_start(
+        &self,
+        plane: &Plane,
+        da: DelayedAltitude,
+    ) -> Option<DelayedAltitudeStart> {
+        if plane.on_ground || plane.altitude <= 0 {
+            return None;
+        }
+        let (pos, current_alt) = match da.trigger {
+            DelayTrigger::AfterTicks(0) => return None,
+            DelayTrigger::AfterTicks(ticks) => {
+                let mut base = plane.clone();
+                base.delayed_altitude = None;
+                let (projected, _) = self.project_plane_after_ticks(&base, ticks);
+                if !self.map.is_inside_strict(projected.pos) {
+                    return None;
+                }
+                (projected.pos, projected.altitude)
+            }
+            DelayTrigger::Location { location, offset } => self
+                .validate_delayed_altitude_location(plane, location, offset)
+                .ok()?,
+        };
+        let target_alt = match da.action {
+            AltitudeAction::Set(alt) if (0..=MAX_ALTITUDE).contains(&alt) => alt,
+            AltitudeAction::Climb(delta) if delta >= 0 && current_alt + delta <= MAX_ALTITUDE => {
+                current_alt + delta
+            }
+            AltitudeAction::Descend(delta) if delta >= 0 && current_alt - delta >= 0 => {
+                current_alt - delta
+            }
+            _ => return None,
+        };
+        Some(DelayedAltitudeStart {
+            pos,
+            current_alt,
+            target_alt,
+        })
+    }
+
+    /// Return the grid cell and target altitude where a non-landing airborne altitude change
+    /// (immediate or delayed) completes along `plane`'s deterministic flight plan, or `None` if
+    /// `plane` is on the ground, already level with no pending altitude change, descending to 0
+    /// (landing), or leaves the arena before completing (completing directly on an Exit border
+    /// cell is included).
+    pub fn simulate_altitude_level_off(&self, plane: &Plane) -> Option<AltitudeLevelOff> {
+        if plane.on_ground || plane.altitude <= 0 {
+            return None;
+        }
+        let mut sim = plane.clone();
+        if sim.delayed_altitude.is_none()
+            && (sim.altitude == sim.target_altitude || sim.target_altitude == 0)
+        {
+            return None;
+        }
+        let mut sim_clock = self.clock;
+        let mut last_level_off: Option<AltitudeLevelOff> = None;
+        const MAX_PREVIEW_TICKS: u32 = 2048;
+        for _ in 0..MAX_PREVIEW_TICKS {
+            sim_clock = sim_clock.saturating_add(1);
+            let should_move = match sim.kind {
+                PlaneKind::Jet => true,
+                PlaneKind::Prop => sim_clock.is_multiple_of(2),
+            };
+            if should_move {
+                let prev_alt = sim.altitude;
+                Self::advance_plane_kinematics(&self.map, &mut sim);
+                if sim.altitude <= 0 {
+                    return None;
+                }
+                let in_valid_cell =
+                    self.map.is_inside_strict(sim.pos) || self.map.exit_at(sim.pos).is_some();
+                if sim.altitude != prev_alt && sim.altitude == sim.target_altitude {
+                    if in_valid_cell {
+                        last_level_off = Some(AltitudeLevelOff {
+                            pos: sim.pos,
+                            altitude: sim.altitude,
+                        });
+                    } else {
+                        last_level_off = None;
+                    }
+                    if sim.delayed_altitude.is_none() {
+                        return last_level_off;
+                    }
+                }
+                if !self.map.is_inside_strict(sim.pos) {
+                    return None;
+                }
+            }
+            Self::advance_plane_tick_delays(&mut sim);
+            if sim.delayed_altitude.is_none() {
+                if sim.target_altitude == 0 {
+                    return None;
+                }
+                if sim.altitude == sim.target_altitude {
+                    return last_level_off;
+                }
+            }
+        }
+        None
+    }
+
     /// Returns `true` if `plane`'s current deterministic flight plan (including climbs/descents,
-    /// active turns, circling maneuvers, and any queued delayed beacon/airport command) will
+    /// active turns, circling maneuvers, and any queued delayed heading or altitude command) will
     /// safely land at its destination airport or leave through its destination exit at altitude 9
     /// without running out of fuel (ignoring collisions with other planes).
     pub fn is_plane_on_safe_course(&self, plane: &Plane) -> bool {
-        if (plane.on_ground || plane.altitude == 0) && plane.target_altitude <= 0 {
+        let has_takeoff = plane.target_altitude > 0
+            || plane.delayed_altitude.is_some_and(|da| {
+                matches!(
+                    da.action,
+                    AltitudeAction::Set(a) | AltitudeAction::Climb(a) if a > 0
+                )
+            });
+        if (plane.on_ground || plane.altitude == 0) && !has_takeoff {
             return false;
         }
         let mut sim = plane.clone();
-        sim.on_ground = false;
+        let mut sim_clock = self.clock;
         loop {
-            match Self::advance_plane_one_move(&self.map, &mut sim) {
-                PlaneStepOutcome::InFlight => {}
-                PlaneStepOutcome::SafeExit | PlaneStepOutcome::SafeLanding => return true,
-                PlaneStepOutcome::Failed(_) => return false,
+            sim_clock = sim_clock.saturating_add(1);
+            if sim.on_ground {
+                if sim.target_altitude > 0 {
+                    sim.on_ground = false;
+                } else if sim.delayed_altitude.is_none() {
+                    return false;
+                }
             }
+            if !sim.on_ground {
+                let should_move = match sim.kind {
+                    PlaneKind::Jet => true,
+                    PlaneKind::Prop => sim_clock.is_multiple_of(2),
+                };
+                if should_move {
+                    match Self::advance_plane_one_move(&self.map, &mut sim) {
+                        PlaneStepOutcome::InFlight => {}
+                        PlaneStepOutcome::SafeExit | PlaneStepOutcome::SafeLanding => return true,
+                        PlaneStepOutcome::Failed(_) => return false,
+                    }
+                }
+            }
+            Self::advance_plane_tick_delays(&mut sim);
         }
     }
 
@@ -907,7 +1301,7 @@ impl GameState {
     ///   - Any flight-plan-changing command (immediate or delayed, including ground takeoff
     ///     clearance) that puts the plane on a deterministic safe course to land or exit at the
     ///     required altitude with sufficient fuel automatically sets `PlaneStatus::Ignored`.
-    ///   - A delayed `@bN`/`@aN` command that does not result in a safe exit or landing
+    ///   - A delayed `@bN`/`@aN`/`@<ticks>` command that does not result in a safe exit or landing
     ///     automatically sets a `Marked` or previously safe plane to `PlaneStatus::Unmarked` so it
     ///     stays dimmed until the delayed command triggers and re-marks it (explicitly `Ignored`
     ///     off-course planes remain `Ignored`). Subsequent off-course altitude changes on an
@@ -933,18 +1327,71 @@ impl GameState {
         // (holding in `airborne` at altitude 0 until the next even tick) cannot turn, circle,
         // or change mark status before lifting off.
         if plane_snapshot.on_ground || plane_snapshot.altitude == 0 {
-            let new_target = match cmd {
+            let changed = match cmd {
                 PlaneCommand::SetAltitude(alt) => {
                     if !(0..=MAX_ALTITUDE).contains(&alt) {
                         return Err(CommandError::new("Altitude must be between 0 and 9"));
                     }
-                    alt
+                    let changed = alt != plane_snapshot.target_altitude
+                        || plane_snapshot.delayed_altitude.is_some();
+                    let p = self.find_plane_mut(plane_letter).unwrap();
+                    p.target_altitude = alt;
+                    p.delayed_altitude = None;
+                    changed
                 }
                 PlaneCommand::Climb(delta) => {
                     if !(0..=MAX_ALTITUDE).contains(&delta) {
                         return Err(CommandError::new("Invalid takeoff climb altitude"));
                     }
-                    delta.min(MAX_ALTITUDE)
+                    let new_target = delta.min(MAX_ALTITUDE);
+                    let changed = new_target != plane_snapshot.target_altitude
+                        || plane_snapshot.delayed_altitude.is_some();
+                    let p = self.find_plane_mut(plane_letter).unwrap();
+                    p.target_altitude = new_target;
+                    p.delayed_altitude = None;
+                    changed
+                }
+                PlaneCommand::DelayedAltitude { action, trigger } => {
+                    if self.classic_mode {
+                        return Err(CommandError::new(
+                            "Delayed altitude commands are disabled in classic mode",
+                        ));
+                    }
+                    let ticks = match trigger {
+                        DelayTrigger::AfterTicks(0) => {
+                            return Err(CommandError::new("Delay ticks must be at least 1"));
+                        }
+                        DelayTrigger::AfterTicks(n) => n,
+                        DelayTrigger::Location { .. } => {
+                            return Err(CommandError::new(
+                                "Delayed beacon/airport commands are not supported on the ground",
+                            ));
+                        }
+                    };
+                    match action {
+                        AltitudeAction::Set(alt) if !(0..=MAX_ALTITUDE).contains(&alt) => {
+                            return Err(CommandError::new("Altitude must be between 0 and 9"));
+                        }
+                        AltitudeAction::Climb(delta) if !(0..=MAX_ALTITUDE).contains(&delta) => {
+                            return Err(CommandError::new("Invalid takeoff climb altitude"));
+                        }
+                        AltitudeAction::Descend(_) => {
+                            return Err(CommandError::new(
+                                "Plane is waiting at airport; can only be told to take off (a0-a9)",
+                            ));
+                        }
+                        _ => {}
+                    }
+                    let new_da = DelayedAltitude {
+                        trigger: DelayTrigger::AfterTicks(ticks),
+                        action,
+                    };
+                    let changed = plane_snapshot.target_altitude != 0
+                        || plane_snapshot.delayed_altitude != Some(new_da);
+                    let p = self.find_plane_mut(plane_letter).unwrap();
+                    p.target_altitude = 0;
+                    p.delayed_altitude = Some(new_da);
+                    changed
                 }
                 _ => {
                     return Err(CommandError::new(
@@ -952,8 +1399,6 @@ impl GameState {
                     ));
                 }
             };
-            let changed = new_target != plane_snapshot.target_altitude;
-            self.find_plane_mut(plane_letter).unwrap().target_altitude = new_target;
             if auto_ignore && changed {
                 let safe = {
                     let p = self.find_plane(plane_letter).unwrap();
@@ -968,96 +1413,175 @@ impl GameState {
             return Ok(());
         }
 
-        // Validate optional delay location (beacon or airport), offset, and flight path first.
-        let delay_pos = match &cmd {
-            PlaneCommand::Circle { at: Some(trig), .. }
-            | PlaneCommand::TurnTo { at: Some(trig), .. }
-            | PlaneCommand::TurnRelative { at: Some(trig), .. }
-            | PlaneCommand::TurnTowards { at: Some(trig), .. } => {
+        // Validate delayed altitude commands before mutating state.
+        let validated_delayed_alt: Option<DelayedAltitude> = match &cmd {
+            PlaneCommand::DelayedAltitude { action, trigger } => {
                 if self.classic_mode {
-                    if matches!(trig.location, DelayLocation::Airport(_)) {
-                        return Err(CommandError::new(
-                            "Delayed airport commands are disabled in classic mode",
-                        ));
-                    }
-                    if trig.offset != DelayOffset::At {
-                        return Err(CommandError::new(
-                            "Before/after delayed commands are disabled in classic mode",
-                        ));
-                    }
-                }
-                if matches!(
-                    cmd,
-                    PlaneCommand::Circle {
-                        at: Some(DelayTrigger {
-                            location: DelayLocation::Airport(_),
-                            offset: DelayOffset::Before | DelayOffset::After,
-                        }),
-                        ..
-                    }
-                ) {
                     return Err(CommandError::new(
-                        "Before/after offset is not supported for delayed airport circles",
+                        "Delayed altitude commands are disabled in classic mode",
                     ));
                 }
-                let anchor_pos = self.resolve_nav_target(trig.to_nav_target())?;
-                let label = match trig.location {
-                    DelayLocation::Beacon(_) => "Beacon",
-                    DelayLocation::Airport(_) => "Airport",
-                };
-                let anchor_on_path = match trig.offset {
-                    DelayOffset::At | DelayOffset::Before => plane_snapshot
-                        .dir
-                        .is_in_flight_path(plane_snapshot.pos, anchor_pos),
-                    DelayOffset::After => {
-                        plane_snapshot.pos == anchor_pos
-                            || plane_snapshot
-                                .dir
-                                .is_in_flight_path(plane_snapshot.pos, anchor_pos)
+                let projected_alt = match *trigger {
+                    DelayTrigger::AfterTicks(0) => {
+                        return Err(CommandError::new("Delay ticks must be at least 1"));
+                    }
+                    DelayTrigger::AfterTicks(ticks) => {
+                        let mut base = plane_snapshot.clone();
+                        base.delayed_altitude = None;
+                        self.project_plane_after_ticks(&base, ticks).0.altitude
+                    }
+                    DelayTrigger::Location { location, offset } => {
+                        self.validate_delayed_altitude_location(&plane_snapshot, location, offset)?
+                            .1
                     }
                 };
-                if !anchor_on_path {
-                    return Err(CommandError::new(format!(
-                        "{} is not in flight path",
-                        label
-                    )));
-                }
-                let trigger_pos = trig.trigger_pos(anchor_pos, plane_snapshot.dir);
-                if !self.map.is_inside_strict(trigger_pos) {
-                    let rel = match trig.offset {
-                        DelayOffset::Before => "before",
-                        DelayOffset::At => "at",
-                        DelayOffset::After => "after",
-                    };
-                    return Err(CommandError::new(format!(
-                        "Trigger cell {} {} is outside the arena",
-                        rel,
-                        label.to_ascii_lowercase()
-                    )));
-                }
-                if let PlaneCommand::Circle {
-                    dir,
-                    at:
-                        Some(DelayTrigger {
-                            location: DelayLocation::Airport(idx),
-                            offset: DelayOffset::At,
-                        }),
-                } = &cmd
-                {
-                    if let Some(entry) = self.airport_circle_entry(*idx, plane_snapshot.dir, *dir) {
-                        if plane_snapshot.pos != entry.trigger_pos
-                            && !plane_snapshot
-                                .dir
-                                .is_in_flight_path(plane_snapshot.pos, entry.trigger_pos)
-                        {
-                            return Err(CommandError::new(
-                                "Too close to airport to enter holding pattern",
-                            ));
+                match *action {
+                    AltitudeAction::Set(alt) => {
+                        if !(0..=MAX_ALTITUDE).contains(&alt) {
+                            return Err(CommandError::new("Altitude must be between 0 and 9"));
+                        }
+                    }
+                    AltitudeAction::Climb(delta) => {
+                        if delta < 0 || projected_alt + delta > MAX_ALTITUDE {
+                            return Err(CommandError::new("Cannot climb above 9000 feet"));
+                        }
+                    }
+                    AltitudeAction::Descend(delta) => {
+                        if delta < 0 || projected_alt - delta < 0 {
+                            return Err(CommandError::new("Cannot descend below 0 feet"));
                         }
                     }
                 }
-                Some((*trig, trigger_pos))
+                Some(DelayedAltitude {
+                    trigger: *trigger,
+                    action: *action,
+                })
             }
+            _ => None,
+        };
+
+        // Validate optional delay trigger for heading commands (beacon/airport or ticks).
+        enum ValidatedHeadingDelay {
+            Location {
+                trigger: DelayTrigger,
+                trigger_pos: Coord,
+            },
+            AfterTicks {
+                ticks: u32,
+                projected: Plane,
+            },
+        }
+
+        let heading_delay = match &cmd {
+            PlaneCommand::Circle { at: Some(trig), .. }
+            | PlaneCommand::TurnTo { at: Some(trig), .. }
+            | PlaneCommand::TurnRelative { at: Some(trig), .. }
+            | PlaneCommand::TurnTowards { at: Some(trig), .. } => match *trig {
+                DelayTrigger::AfterTicks(ticks) => {
+                    if self.classic_mode {
+                        return Err(CommandError::new(
+                            "Tick-delayed commands are disabled in classic mode",
+                        ));
+                    }
+                    if ticks == 0 {
+                        return Err(CommandError::new("Delay ticks must be at least 1"));
+                    }
+                    let mut base = plane_snapshot.clone();
+                    base.delayed = None;
+                    let (projected, _) = self.project_plane_after_ticks(&base, ticks);
+                    Some(ValidatedHeadingDelay::AfterTicks { ticks, projected })
+                }
+                DelayTrigger::Location { location, offset } => {
+                    if self.classic_mode {
+                        if matches!(location, DelayLocation::Airport(_)) {
+                            return Err(CommandError::new(
+                                "Delayed airport commands are disabled in classic mode",
+                            ));
+                        }
+                        if offset != DelayOffset::At {
+                            return Err(CommandError::new(
+                                "Before/after delayed commands are disabled in classic mode",
+                            ));
+                        }
+                    }
+                    if matches!(
+                        cmd,
+                        PlaneCommand::Circle {
+                            at: Some(DelayTrigger::Location {
+                                location: DelayLocation::Airport(_),
+                                offset: DelayOffset::Before | DelayOffset::After,
+                            }),
+                            ..
+                        }
+                    ) {
+                        return Err(CommandError::new(
+                            "Before/after offset is not supported for delayed airport circles",
+                        ));
+                    }
+                    let anchor_pos = self.resolve_nav_target(location.to_nav_target())?;
+                    let label = match location {
+                        DelayLocation::Beacon(_) => "Beacon",
+                        DelayLocation::Airport(_) => "Airport",
+                    };
+                    let anchor_on_path = match offset {
+                        DelayOffset::At | DelayOffset::Before => plane_snapshot
+                            .dir
+                            .is_in_flight_path(plane_snapshot.pos, anchor_pos),
+                        DelayOffset::After => {
+                            plane_snapshot.pos == anchor_pos
+                                || plane_snapshot
+                                    .dir
+                                    .is_in_flight_path(plane_snapshot.pos, anchor_pos)
+                        }
+                    };
+                    if !anchor_on_path {
+                        return Err(CommandError::new(format!(
+                            "{} is not in flight path",
+                            label
+                        )));
+                    }
+                    let trigger_pos = offset.apply(anchor_pos, plane_snapshot.dir);
+                    if !self.map.is_inside_strict(trigger_pos) {
+                        let rel = match offset {
+                            DelayOffset::Before => "before",
+                            DelayOffset::At => "at",
+                            DelayOffset::After => "after",
+                        };
+                        return Err(CommandError::new(format!(
+                            "Trigger cell {} {} is outside the arena",
+                            rel,
+                            label.to_ascii_lowercase()
+                        )));
+                    }
+                    if let PlaneCommand::Circle {
+                        dir,
+                        at:
+                            Some(DelayTrigger::Location {
+                                location: DelayLocation::Airport(idx),
+                                offset: DelayOffset::At,
+                            }),
+                    } = &cmd
+                    {
+                        if let Some(entry) =
+                            self.airport_circle_entry(*idx, plane_snapshot.dir, *dir)
+                        {
+                            if plane_snapshot.pos != entry.trigger_pos
+                                && !plane_snapshot
+                                    .dir
+                                    .is_in_flight_path(plane_snapshot.pos, entry.trigger_pos)
+                            {
+                                return Err(CommandError::new(
+                                    "Too close to airport to enter holding pattern",
+                                ));
+                            }
+                        }
+                    }
+                    Some(ValidatedHeadingDelay::Location {
+                        trigger: *trig,
+                        trigger_pos,
+                    })
+                }
+            },
             _ => None,
         };
 
@@ -1068,7 +1592,10 @@ impl GameState {
             PlaneCommand::TurnRelative {
                 clockwise, steps, ..
             } => {
-                let base = plane_snapshot.planned_heading();
+                let base = match &heading_delay {
+                    Some(ValidatedHeadingDelay::AfterTicks { projected, .. }) => projected.dir,
+                    _ => plane_snapshot.planned_heading(),
+                };
                 let new_dir = if *clockwise {
                     base.turn_cw(*steps)
                 } else {
@@ -1078,7 +1605,11 @@ impl GameState {
             }
             PlaneCommand::TurnTowards { target, .. } => {
                 let target_pos = self.resolve_nav_target(*target)?;
-                let origin_pos = delay_pos.map(|(_, pos)| pos).unwrap_or(plane_snapshot.pos);
+                let origin_pos = match &heading_delay {
+                    Some(ValidatedHeadingDelay::Location { trigger_pos, .. }) => *trigger_pos,
+                    Some(ValidatedHeadingDelay::AfterTicks { projected, .. }) => projected.pos,
+                    None => plane_snapshot.pos,
+                };
                 let dir = Direction::towards(origin_pos, target_pos)
                     .ok_or_else(|| CommandError::new("Plane is already at the target location"))?;
                 Some(HeadingCommand::TurnTo(dir))
@@ -1086,7 +1617,8 @@ impl GameState {
             _ => None,
         };
 
-        let was_safe = if auto_ignore && delay_pos.is_some() {
+        let is_delayed_cmd = heading_delay.is_some() || validated_delayed_alt.is_some();
+        let was_safe = if auto_ignore && is_delayed_cmd {
             self.is_plane_on_safe_course(&plane_snapshot)
         } else {
             false
@@ -1105,8 +1637,9 @@ impl GameState {
                     if !(0..=MAX_ALTITUDE).contains(&alt) {
                         return Err(CommandError::new("Altitude must be between 0 and 9"));
                     }
-                    let changed = alt != p.target_altitude;
+                    let changed = alt != p.target_altitude || p.delayed_altitude.is_some();
                     p.target_altitude = alt;
+                    p.delayed_altitude = None;
                     if changed {
                         StatusUpdate::ImmediateChanged { is_altitude: true }
                     } else {
@@ -1118,8 +1651,9 @@ impl GameState {
                     if next > MAX_ALTITUDE {
                         return Err(CommandError::new("Cannot climb above 9000 feet"));
                     }
-                    let changed = next != p.target_altitude;
+                    let changed = next != p.target_altitude || p.delayed_altitude.is_some();
                     p.target_altitude = next;
+                    p.delayed_altitude = None;
                     if changed {
                         StatusUpdate::ImmediateChanged { is_altitude: true }
                     } else {
@@ -1131,10 +1665,21 @@ impl GameState {
                     if next < 0 {
                         return Err(CommandError::new("Cannot descend below 0 feet"));
                     }
-                    let changed = next != p.target_altitude;
+                    let changed = next != p.target_altitude || p.delayed_altitude.is_some();
                     p.target_altitude = next;
+                    p.delayed_altitude = None;
                     if changed {
                         StatusUpdate::ImmediateChanged { is_altitude: true }
+                    } else {
+                        StatusUpdate::None
+                    }
+                }
+                PlaneCommand::DelayedAltitude { .. } => {
+                    let new_da = validated_delayed_alt.unwrap();
+                    let changed = p.delayed_altitude != Some(new_da);
+                    p.delayed_altitude = Some(new_da);
+                    if changed {
+                        StatusUpdate::DelayedChanged { was_safe }
                     } else {
                         StatusUpdate::None
                     }
@@ -1156,36 +1701,48 @@ impl GameState {
                 | PlaneCommand::TurnRelative { .. }
                 | PlaneCommand::TurnTowards { .. } => {
                     let action = resolved_heading.unwrap();
-                    if let Some((trigger, _)) = delay_pos {
-                        let new_delayed = DelayedCommand {
-                            location: trigger.location,
-                            offset: trigger.offset,
-                            action,
-                        };
-                        let changed = p.heading_cmd != HeadingCommand::Maintain
-                            || p.delayed != Some(new_delayed);
-                        p.heading_cmd = HeadingCommand::Maintain;
-                        p.delayed = Some(new_delayed);
-                        if changed {
-                            StatusUpdate::DelayedChanged { was_safe }
-                        } else {
-                            StatusUpdate::None
+                    match heading_delay {
+                        Some(ValidatedHeadingDelay::Location { trigger, .. }) => {
+                            let new_delayed = DelayedCommand { trigger, action };
+                            let changed = p.heading_cmd != HeadingCommand::Maintain
+                                || p.delayed != Some(new_delayed);
+                            p.heading_cmd = HeadingCommand::Maintain;
+                            p.delayed = Some(new_delayed);
+                            if changed {
+                                StatusUpdate::DelayedChanged { was_safe }
+                            } else {
+                                StatusUpdate::None
+                            }
                         }
-                    } else {
-                        let current_heading = match p.heading_cmd {
-                            HeadingCommand::Circle(dir)
-                            | HeadingCommand::EnterCircle {
-                                circle_dir: dir, ..
-                            } => HeadingCommand::Circle(dir),
-                            _ => HeadingCommand::TurnTo(p.planned_heading()),
-                        };
-                        let heading_changed = p.delayed.is_some() || action != current_heading;
-                        p.delayed = None;
-                        p.heading_cmd = action;
-                        if heading_changed {
-                            StatusUpdate::ImmediateChanged { is_altitude: false }
-                        } else {
-                            StatusUpdate::None
+                        Some(ValidatedHeadingDelay::AfterTicks { ticks, .. }) => {
+                            let new_delayed = DelayedCommand {
+                                trigger: DelayTrigger::AfterTicks(ticks),
+                                action,
+                            };
+                            let changed = p.delayed != Some(new_delayed);
+                            p.delayed = Some(new_delayed);
+                            if changed {
+                                StatusUpdate::DelayedChanged { was_safe }
+                            } else {
+                                StatusUpdate::None
+                            }
+                        }
+                        None => {
+                            let current_heading = match p.heading_cmd {
+                                HeadingCommand::Circle(dir)
+                                | HeadingCommand::EnterCircle {
+                                    circle_dir: dir, ..
+                                } => HeadingCommand::Circle(dir),
+                                _ => HeadingCommand::TurnTo(p.planned_heading()),
+                            };
+                            let heading_changed = p.delayed.is_some() || action != current_heading;
+                            p.delayed = None;
+                            p.heading_cmd = action;
+                            if heading_changed {
+                                StatusUpdate::ImmediateChanged { is_altitude: false }
+                            } else {
+                                StatusUpdate::None
+                            }
                         }
                     }
                 }
@@ -1305,7 +1862,15 @@ impl GameState {
             }
         }
 
-        // 4. Spawn new plane when timer elapses.
+        // 4. Advance tick-based delayed commands on surviving airborne and ground planes.
+        for plane in &mut self.airborne {
+            Self::advance_plane_tick_delays(plane);
+        }
+        for plane in &mut self.ground {
+            Self::advance_plane_tick_delays(plane);
+        }
+
+        // 5. Spawn new plane when timer elapses.
         if self.clock >= self.next_plane_tick {
             if self.try_spawn_plane() {
                 self.schedule_next_plane();
