@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents working in `atc-rs` — a Rust port of the classic BSD Games Air Traffic Controller (`atc`) terminal game.
+Guidance for coding agents working in `atc-rs` — a Rust port of the classic BSD Games Air Traffic Controller (`atc`) terminal game, with gameplay additions and a classic mode.
 
 ## Tech Stack
 

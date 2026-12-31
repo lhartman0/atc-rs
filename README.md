@@ -1,6 +1,6 @@
 # atc-rs
 
-A Rust port of the classic BSD Games **Air Traffic Controller (`atc`)** terminal game, originally written by Ed James (UC Berkeley, 1986), with modern gameplay enhancements enabled by default (pass `-c` / `--classic` for original BSD rules).
+A Rust port of the classic BSD Games **Air Traffic Controller (`atc`)** terminal game, originally written by Ed James (UC Berkeley, 1986), with gameplay additions enabled by default (pass `-c` / `--classic` for original BSD rules).
 
 ![Gameplay demo of atc-rs](assets/demo.gif)
 
