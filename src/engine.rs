@@ -3,8 +3,8 @@ use std::fmt;
 use crate::map::{AirspaceMap, Beacon, MAX_OBJECTS};
 use crate::rng::Rng;
 use crate::types::{
-    AirportCircleEntry, CircleDir, Coord, DelayLocation, DelayedCommand, Destination, Direction,
-    HeadingCommand, NavTarget, PlaneKind, PlaneStatus, MAX_DIR,
+    AirportCircleEntry, CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger, DelayedCommand,
+    Destination, Direction, HeadingCommand, NavTarget, PlaneKind, PlaneStatus, MAX_DIR,
 };
 
 pub const MAX_ALTITUDE: i32 = 9;
@@ -117,7 +117,7 @@ impl Plane {
                 HeadingCommand::TurnTo(d) => format!("{}", d.degrees()),
                 HeadingCommand::Maintain => String::new(),
             };
-            return format!("{} @ {}", act, delayed.location);
+            return format!("{} @ {}", act, delayed.trigger());
         }
 
         match self.heading_cmd {
@@ -251,21 +251,39 @@ pub enum PlaneCommand {
     Unmark,
     Circle {
         dir: CircleDir,
-        at: Option<DelayLocation>,
+        at: Option<DelayTrigger>,
     },
     TurnTo {
         dir: Direction,
-        at: Option<DelayLocation>,
+        at: Option<DelayTrigger>,
     },
     TurnRelative {
         clockwise: bool,
         steps: u8,
-        at: Option<DelayLocation>,
+        at: Option<DelayTrigger>,
     },
     TurnTowards {
         target: NavTarget,
-        at: Option<DelayLocation>,
+        at: Option<DelayTrigger>,
     },
+}
+
+impl PlaneCommand {
+    /// Return the delayed trigger location and offset attached to this command, if any.
+    pub const fn delay_trigger(&self) -> Option<DelayTrigger> {
+        match *self {
+            Self::Circle { at, .. }
+            | Self::TurnTo { at, .. }
+            | Self::TurnRelative { at, .. }
+            | Self::TurnTowards { at, .. } => at,
+            Self::SetAltitude(_)
+            | Self::Climb(_)
+            | Self::Descend(_)
+            | Self::Mark
+            | Self::Ignore
+            | Self::Unmark => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -737,28 +755,30 @@ impl GameState {
             plane.altitude -= 1;
         }
 
-        // Trigger delayed command when reaching its trigger cell (over the beacon/airport,
-        // or at the holding-pattern entry cell for delayed airport circles).
+        // Trigger delayed command when reaching its trigger cell (over, 1 before, or 1 after
+        // the beacon/airport, or at the holding-pattern entry cell for delayed airport circles).
         if let Some(delayed) = plane.delayed {
-            let triggered = match (delayed.location, delayed.action) {
-                (DelayLocation::Airport(idx), HeadingCommand::Circle(circle_dir)) => {
-                    Self::airport_circle_entry_for_map(map, idx, plane.dir, circle_dir)
-                        .filter(|entry| entry.trigger_pos == plane.pos)
-                        .map(|entry| HeadingCommand::EnterCircle {
-                            dir: entry.entry_dir,
-                            steps: entry.entry_steps,
-                            circle_dir,
-                        })
-                }
-                (DelayLocation::Beacon(idx), action) => map
+            let triggered = match (delayed.location, delayed.offset, delayed.action) {
+                (
+                    DelayLocation::Airport(idx),
+                    DelayOffset::At,
+                    HeadingCommand::Circle(circle_dir),
+                ) => Self::airport_circle_entry_for_map(map, idx, plane.dir, circle_dir)
+                    .filter(|entry| entry.trigger_pos == plane.pos)
+                    .map(|entry| HeadingCommand::EnterCircle {
+                        dir: entry.entry_dir,
+                        steps: entry.entry_steps,
+                        circle_dir,
+                    }),
+                (DelayLocation::Beacon(idx), offset, action) => map
                     .beacons
                     .get(idx)
-                    .filter(|b| b.pos == plane.pos)
+                    .filter(|b| offset.apply(b.pos, plane.dir) == plane.pos)
                     .map(|_| action),
-                (DelayLocation::Airport(idx), action) => map
+                (DelayLocation::Airport(idx), offset, action) => map
                     .airports
                     .get(idx)
-                    .filter(|a| a.pos == plane.pos)
+                    .filter(|a| offset.apply(a.pos, plane.dir) == plane.pos)
                     .map(|_| action),
             };
             if let Some(next_cmd) = triggered {
@@ -948,34 +968,80 @@ impl GameState {
             return Ok(());
         }
 
-        // Validate optional delay location (beacon or airport) and flight path first.
+        // Validate optional delay location (beacon or airport), offset, and flight path first.
         let delay_pos = match &cmd {
-            PlaneCommand::Circle { at: Some(loc), .. }
-            | PlaneCommand::TurnTo { at: Some(loc), .. }
-            | PlaneCommand::TurnRelative { at: Some(loc), .. }
-            | PlaneCommand::TurnTowards { at: Some(loc), .. } => {
-                if self.classic_mode && matches!(loc, DelayLocation::Airport(_)) {
+            PlaneCommand::Circle { at: Some(trig), .. }
+            | PlaneCommand::TurnTo { at: Some(trig), .. }
+            | PlaneCommand::TurnRelative { at: Some(trig), .. }
+            | PlaneCommand::TurnTowards { at: Some(trig), .. } => {
+                if self.classic_mode {
+                    if matches!(trig.location, DelayLocation::Airport(_)) {
+                        return Err(CommandError::new(
+                            "Delayed airport commands are disabled in classic mode",
+                        ));
+                    }
+                    if trig.offset != DelayOffset::At {
+                        return Err(CommandError::new(
+                            "Before/after delayed commands are disabled in classic mode",
+                        ));
+                    }
+                }
+                if matches!(
+                    cmd,
+                    PlaneCommand::Circle {
+                        at: Some(DelayTrigger {
+                            location: DelayLocation::Airport(_),
+                            offset: DelayOffset::Before | DelayOffset::After,
+                        }),
+                        ..
+                    }
+                ) {
                     return Err(CommandError::new(
-                        "Delayed airport commands are disabled in classic mode",
+                        "Before/after offset is not supported for delayed airport circles",
                     ));
                 }
-                let pos = self.resolve_nav_target(loc.to_nav_target())?;
-                if !plane_snapshot
-                    .dir
-                    .is_in_flight_path(plane_snapshot.pos, pos)
-                {
-                    let label = match loc {
-                        DelayLocation::Beacon(_) => "Beacon",
-                        DelayLocation::Airport(_) => "Airport",
-                    };
+                let anchor_pos = self.resolve_nav_target(trig.to_nav_target())?;
+                let label = match trig.location {
+                    DelayLocation::Beacon(_) => "Beacon",
+                    DelayLocation::Airport(_) => "Airport",
+                };
+                let anchor_on_path = match trig.offset {
+                    DelayOffset::At | DelayOffset::Before => plane_snapshot
+                        .dir
+                        .is_in_flight_path(plane_snapshot.pos, anchor_pos),
+                    DelayOffset::After => {
+                        plane_snapshot.pos == anchor_pos
+                            || plane_snapshot
+                                .dir
+                                .is_in_flight_path(plane_snapshot.pos, anchor_pos)
+                    }
+                };
+                if !anchor_on_path {
                     return Err(CommandError::new(format!(
                         "{} is not in flight path",
                         label
                     )));
                 }
+                let trigger_pos = trig.trigger_pos(anchor_pos, plane_snapshot.dir);
+                if !self.map.is_inside_strict(trigger_pos) {
+                    let rel = match trig.offset {
+                        DelayOffset::Before => "before",
+                        DelayOffset::At => "at",
+                        DelayOffset::After => "after",
+                    };
+                    return Err(CommandError::new(format!(
+                        "Trigger cell {} {} is outside the arena",
+                        rel,
+                        label.to_ascii_lowercase()
+                    )));
+                }
                 if let PlaneCommand::Circle {
                     dir,
-                    at: Some(DelayLocation::Airport(idx)),
+                    at:
+                        Some(DelayTrigger {
+                            location: DelayLocation::Airport(idx),
+                            offset: DelayOffset::At,
+                        }),
                 } = &cmd
                 {
                     if let Some(entry) = self.airport_circle_entry(*idx, plane_snapshot.dir, *dir) {
@@ -990,7 +1056,7 @@ impl GameState {
                         }
                     }
                 }
-                Some((*loc, pos))
+                Some((*trig, trigger_pos))
             }
             _ => None,
         };
@@ -1090,8 +1156,12 @@ impl GameState {
                 | PlaneCommand::TurnRelative { .. }
                 | PlaneCommand::TurnTowards { .. } => {
                     let action = resolved_heading.unwrap();
-                    if let Some((location, _)) = delay_pos {
-                        let new_delayed = DelayedCommand { location, action };
+                    if let Some((trigger, _)) = delay_pos {
+                        let new_delayed = DelayedCommand {
+                            location: trigger.location,
+                            offset: trigger.offset,
+                            action,
+                        };
                         let changed = p.heading_cmd != HeadingCommand::Maintain
                             || p.delayed != Some(new_delayed);
                         p.heading_cmd = HeadingCommand::Maintain;

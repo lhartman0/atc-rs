@@ -1,5 +1,5 @@
 use crate::engine::PlaneCommand;
-use crate::types::{CircleDir, DelayLocation, Direction, NavTarget};
+use crate::types::{CircleDir, DelayLocation, DelayOffset, DelayTrigger, Direction, NavTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavKind {
@@ -28,6 +28,7 @@ enum ParserState {
     DelayOpt,
     DelayObj,
     DelayNum { kind: DelayKind },
+    DelayOffset,
     Done,
 }
 
@@ -118,8 +119,24 @@ impl CommandInput {
     }
 
     pub fn display_text(&self) -> String {
+        let delay_preposition = self
+            .current()
+            .command
+            .as_ref()
+            .and_then(PlaneCommand::delay_trigger)
+            .map(|trig| match trig.offset {
+                DelayOffset::Before => "1 before ",
+                DelayOffset::At => "at ",
+                DelayOffset::After => "1 after ",
+            });
         let mut out = String::new();
         for f in &self.stack {
+            if f.state == ParserState::DelayObj {
+                if let Some(prep) = delay_preposition {
+                    out.push_str(prep);
+                    continue;
+                }
+            }
             out.push_str(&f.display);
         }
         out
@@ -188,6 +205,7 @@ impl CommandInput {
                 DelayKind::Beacon => "0-9 (beacon number)",
                 DelayKind::Airport => "0-9 (airport number)",
             },
+            ParserState::DelayOffset => "b(efore) a(fter) <Enter>",
             ParserState::Done => "<Enter> to execute | . tick | <Backspace> to edit",
         }
     }
@@ -483,14 +501,42 @@ impl CommandInput {
                         DelayKind::Beacon => DelayLocation::Beacon(idx),
                         DelayKind::Airport => DelayLocation::Airport(idx),
                     };
-                    let updated_cmd = cur.command.map(|cmd| attach_delay(cmd, location));
+                    let allow_offset = !self.classic_mode
+                        && !(kind == DelayKind::Airport
+                            && matches!(cur.command, Some(PlaneCommand::Circle { .. })));
+                    let updated_cmd = cur
+                        .command
+                        .map(|cmd| attach_delay(cmd, DelayTrigger::at(location)));
                     Some(Frame {
-                        state: ParserState::Done,
+                        state: if allow_offset {
+                            ParserState::DelayOffset
+                        } else {
+                            ParserState::Done
+                        },
                         display: format!("#{}", idx),
                         plane: cur.plane,
                         command: updated_cmd,
                     })
                 }
+                _ => None,
+            },
+            ParserState::DelayOffset => match ch.to_ascii_lowercase() {
+                'b' => Some(Frame {
+                    state: ParserState::Done,
+                    display: String::new(),
+                    plane: cur.plane,
+                    command: cur
+                        .command
+                        .map(|cmd| attach_delay_offset(cmd, DelayOffset::Before)),
+                }),
+                'a' => Some(Frame {
+                    state: ParserState::Done,
+                    display: String::new(),
+                    plane: cur.plane,
+                    command: cur
+                        .command
+                        .map(|cmd| attach_delay_offset(cmd, DelayOffset::After)),
+                }),
                 _ => None,
             },
             ParserState::Done => None,
@@ -522,6 +568,7 @@ impl CommandInput {
             ParserState::CircleDir
                 | ParserState::TurnRelDir { .. }
                 | ParserState::DelayOpt
+                | ParserState::DelayOffset
                 | ParserState::Done
         );
 
@@ -552,26 +599,53 @@ impl CommandInput {
     }
 }
 
-fn attach_delay(cmd: PlaneCommand, location: DelayLocation) -> PlaneCommand {
+fn attach_delay(cmd: PlaneCommand, trigger: DelayTrigger) -> PlaneCommand {
     match cmd {
         PlaneCommand::Circle { dir, .. } => PlaneCommand::Circle {
             dir,
-            at: Some(location),
+            at: Some(trigger),
         },
         PlaneCommand::TurnTo { dir, .. } => PlaneCommand::TurnTo {
             dir,
-            at: Some(location),
+            at: Some(trigger),
         },
         PlaneCommand::TurnRelative {
             clockwise, steps, ..
         } => PlaneCommand::TurnRelative {
             clockwise,
             steps,
-            at: Some(location),
+            at: Some(trigger),
         },
         PlaneCommand::TurnTowards { target, .. } => PlaneCommand::TurnTowards {
             target,
-            at: Some(location),
+            at: Some(trigger),
+        },
+        other => other,
+    }
+}
+
+fn attach_delay_offset(cmd: PlaneCommand, offset: DelayOffset) -> PlaneCommand {
+    match cmd {
+        PlaneCommand::Circle { dir, at } => PlaneCommand::Circle {
+            dir,
+            at: at.map(|t| t.with_offset(offset)),
+        },
+        PlaneCommand::TurnTo { dir, at } => PlaneCommand::TurnTo {
+            dir,
+            at: at.map(|t| t.with_offset(offset)),
+        },
+        PlaneCommand::TurnRelative {
+            clockwise,
+            steps,
+            at,
+        } => PlaneCommand::TurnRelative {
+            clockwise,
+            steps,
+            at: at.map(|t| t.with_offset(offset)),
+        },
+        PlaneCommand::TurnTowards { target, at } => PlaneCommand::TurnTowards {
+            target,
+            at: at.map(|t| t.with_offset(offset)),
         },
         other => other,
     }
@@ -698,7 +772,7 @@ mod tests {
             ci.pending_command(),
             Some(&PlaneCommand::TurnTowards {
                 target: NavTarget::Exit(2),
-                at: Some(DelayLocation::Beacon(1)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(1))),
             })
         );
 
@@ -708,7 +782,7 @@ mod tests {
             ci.pending_command(),
             Some(&PlaneCommand::TurnTowards {
                 target: NavTarget::Exit(2),
-                at: Some(DelayLocation::Beacon(1)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(1))),
             })
         );
         ci.backspace();
@@ -731,7 +805,7 @@ mod tests {
             ci.pending_command(),
             Some(&PlaneCommand::TurnTowards {
                 target: NavTarget::Exit(2),
-                at: Some(DelayLocation::Airport(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
             })
         );
         ci.clear();
@@ -745,7 +819,7 @@ mod tests {
             ci.pending_command(),
             Some(&PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at: Some(DelayLocation::Beacon(0)),
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
             })
         );
         ci.clear();
@@ -757,7 +831,7 @@ mod tests {
             ci.pending_command(),
             Some(&PlaneCommand::Circle {
                 dir: CircleDir::Right,
-                at: Some(DelayLocation::Airport(2)),
+                at: Some(DelayTrigger::at(DelayLocation::Airport(2))),
             })
         );
     }
@@ -778,13 +852,20 @@ mod tests {
         assert!(ci.push_char('b'));
         assert_eq!(ci.available_help(), "0-9 (beacon number)");
         assert!(ci.push_char('0'));
+        // Classic mode does not allow before/after modifiers.
+        assert_eq!(
+            ci.available_help(),
+            "<Enter> to execute | . tick | <Backspace> to edit"
+        );
+        assert!(!ci.push_char('b'));
+        assert!(!ci.push_char('a'));
         assert_eq!(
             ci.submit(),
             SubmitOutcome::Command {
                 plane: 'a',
                 command: PlaneCommand::Circle {
                     dir: CircleDir::Right,
-                    at: Some(DelayLocation::Beacon(0)),
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
                 },
             }
         );
@@ -799,6 +880,144 @@ mod tests {
         );
         assert!(ci.push_char('d'));
         assert_eq!(ci.available_help(), "a/@ (at beacon) <Enter>");
+    }
+
+    #[test]
+    fn delayed_before_and_after_modifiers_parse_display_backspace_and_restrictions() {
+        // Turn at beacon: b (1 before), Backspace reverts to at, a (1 after), Enter submits.
+        let mut ci = CommandInput::new();
+        for ch in ['a', 't', 'd', '@', 'b', '0'] {
+            assert!(ci.push_char(ch));
+        }
+        assert_eq!(ci.display_text(), "a: turn 90 at beacon #0");
+        assert_eq!(ci.available_help(), "b(efore) a(fter) <Enter>");
+        assert!(!ci.push_char('-'));
+        assert!(!ci.push_char('+'));
+
+        assert!(ci.push_char('b'));
+        assert_eq!(ci.display_text(), "a: turn 90 1 before beacon #0");
+        assert_eq!(
+            ci.available_help(),
+            "<Enter> to execute | . tick | <Backspace> to edit"
+        );
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnTo {
+                dir: Direction::EAST,
+                at: Some(DelayTrigger::before(DelayLocation::Beacon(0))),
+            })
+        );
+        assert!(!ci.push_char('a'));
+
+        // Backspace reverts cleanly back to "at beacon #0".
+        ci.backspace();
+        assert_eq!(ci.display_text(), "a: turn 90 at beacon #0");
+        assert_eq!(ci.available_help(), "b(efore) a(fter) <Enter>");
+        assert_eq!(
+            ci.pending_command(),
+            Some(&PlaneCommand::TurnTo {
+                dir: Direction::EAST,
+                at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
+            })
+        );
+
+        // Uppercase 'A' is accepted as 1 after.
+        assert!(ci.push_char('A'));
+        assert_eq!(ci.display_text(), "a: turn 90 1 after beacon #0");
+        assert_eq!(
+            ci.submit(),
+            SubmitOutcome::Command {
+                plane: 'a',
+                command: PlaneCommand::TurnTo {
+                    dir: Direction::EAST,
+                    at: Some(DelayTrigger::after(DelayLocation::Beacon(0))),
+                },
+            }
+        );
+
+        // Turn at airport supports b/a.
+        ci.clear();
+        for ch in ['a', 't', 't', 'e', '2', '@', 'a', '1', 'b'] {
+            assert!(ci.push_char(ch));
+        }
+        assert_eq!(
+            ci.display_text(),
+            "a: turn towards exit #2 1 before airport #1"
+        );
+        assert_eq!(
+            ci.submit(),
+            SubmitOutcome::Command {
+                plane: 'a',
+                command: PlaneCommand::TurnTowards {
+                    target: NavTarget::Exit(2),
+                    at: Some(DelayTrigger::before(DelayLocation::Airport(1))),
+                },
+            }
+        );
+
+        // Circle at beacon supports b/a.
+        ci.clear();
+        for ch in ['c', 'c', 'l', '@', 'b', '2', 'a'] {
+            assert!(ci.push_char(ch));
+        }
+        assert_eq!(ci.display_text(), "c: circle left 1 after beacon #2");
+        assert_eq!(
+            ci.submit(),
+            SubmitOutcome::Command {
+                plane: 'c',
+                command: PlaneCommand::Circle {
+                    dir: CircleDir::Left,
+                    at: Some(DelayTrigger::after(DelayLocation::Beacon(2))),
+                },
+            }
+        );
+
+        // Relative turn supports b/a and Enter directly submits exact 'at'.
+        assert_eq!(
+            CommandInput::parse_str("atl@b0b").unwrap(),
+            (
+                'a',
+                PlaneCommand::TurnRelative {
+                    clockwise: false,
+                    steps: 1,
+                    at: Some(DelayTrigger::before(DelayLocation::Beacon(0))),
+                }
+            )
+        );
+        assert_eq!(
+            CommandInput::parse_str("atl@b0").unwrap(),
+            (
+                'a',
+                PlaneCommand::TurnRelative {
+                    clockwise: false,
+                    steps: 1,
+                    at: Some(DelayTrigger::at(DelayLocation::Beacon(0))),
+                }
+            )
+        );
+
+        // Delayed airport circles disallow b/a (go straight to Done).
+        ci.clear();
+        for ch in ['b', 'c', '@', 'a', '0'] {
+            assert!(ci.push_char(ch));
+        }
+        assert_eq!(ci.display_text(), "b: circle at airport #0");
+        assert_eq!(
+            ci.available_help(),
+            "<Enter> to execute | . tick | <Backspace> to edit"
+        );
+        assert!(!ci.push_char('b'));
+        assert!(!ci.push_char('a'));
+        assert_eq!(
+            ci.submit(),
+            SubmitOutcome::Command {
+                plane: 'b',
+                command: PlaneCommand::Circle {
+                    dir: CircleDir::Right,
+                    at: Some(DelayTrigger::at(DelayLocation::Airport(0))),
+                },
+            }
+        );
     }
 
     #[test]
