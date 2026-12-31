@@ -5311,3 +5311,159 @@ airport: (10 5 d);
         })
     );
 }
+
+#[test]
+fn simulate_altitude_level_off_covers_immediate_delayed_props_circles_exits_and_landing_exclusion()
+{
+    use atc_rs::types::{AltitudeAction, AltitudeLevelOff, DelayedAltitude};
+
+    let map_src = "\
+update = 5;
+newplane = 10;
+width = 16;
+height = 12;
+exit: (0 5 d) (15 5 a) (6 0 x) (6 11 w);
+beacon: (6 5);
+airport: (10 5 d);
+";
+    let map = parse_map("level_off_test", map_src).unwrap();
+    let mut state = GameState::new_empty(map, Rng::from_seed(1));
+
+    // 1. Immediate climb & descent vs already level vs landing (0).
+    let mut jet = make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        5,
+        Destination::Exit(1),
+        false,
+    );
+    assert_eq!(state.simulate_altitude_level_off(&jet), None); // Already level
+
+    jet.target_altitude = 9; // Climbs 5->6->7->8->9 over 4 moves to (7,5).
+    assert_eq!(
+        state.simulate_altitude_level_off(&jet),
+        Some(AltitudeLevelOff {
+            pos: Coord::new(7, 5),
+            altitude: 9,
+        })
+    );
+
+    jet.target_altitude = 2; // Descends 5->4->3->2 over 3 moves to (6,5).
+    assert_eq!(
+        state.simulate_altitude_level_off(&jet),
+        Some(AltitudeLevelOff {
+            pos: Coord::new(6, 5),
+            altitude: 2,
+        })
+    );
+
+    jet.target_altitude = 0; // Landing -> excluded!
+    assert_eq!(state.simulate_altitude_level_off(&jet), None);
+
+    // 2. Tick-delayed climb (`@2` -> moves to (5,5), then climbs 5->9 over 4 moves to (9,5))
+    //    and beacon-delayed descent (`@b0` at (6,5) -> triggers leaving (6,5), descends 5->3 to (8,5)).
+    jet.target_altitude = 5;
+    jet.delayed_altitude = Some(DelayedAltitude {
+        trigger: DelayTrigger::after_ticks(2),
+        action: AltitudeAction::Set(9),
+    });
+    assert_eq!(
+        state.simulate_altitude_level_off(&jet),
+        Some(AltitudeLevelOff {
+            pos: Coord::new(9, 5),
+            altitude: 9,
+        })
+    );
+
+    jet.delayed_altitude = Some(DelayedAltitude {
+        trigger: DelayTrigger::at(DelayLocation::Beacon(0)),
+        action: AltitudeAction::Descend(2),
+    });
+    assert_eq!(
+        state.simulate_altitude_level_off(&jet),
+        Some(AltitudeLevelOff {
+            pos: Coord::new(8, 5),
+            altitude: 3,
+        })
+    );
+
+    // Delayed landing to 0 is excluded!
+    jet.delayed_altitude = Some(DelayedAltitude {
+        trigger: DelayTrigger::after_ticks(2),
+        action: AltitudeAction::Set(0),
+    });
+    assert_eq!(state.simulate_altitude_level_off(&jet), None);
+
+    // 3. Completing right on Exit 1 (15,5) is included; leaving on non-exit border returns None.
+    jet.delayed_altitude = None;
+    jet.pos = Coord::new(12, 5);
+    jet.altitude = 6;
+    jet.target_altitude = 9; // Reaches 9 right at Exit 1 (15,5)
+    assert_eq!(
+        state.simulate_altitude_level_off(&jet),
+        Some(AltitudeLevelOff {
+            pos: Coord::new(15, 5),
+            altitude: 9,
+        })
+    );
+    jet.pos = Coord::new(13, 5); // Only reaches 8 at Exit 1 -> doesn't complete inside or at exit
+    assert_eq!(state.simulate_altitude_level_off(&jet), None);
+
+    // Non-exit border (15, 4): leaves arena before leveling off -> None.
+    jet.pos = Coord::new(12, 4);
+    assert_eq!(state.simulate_altitude_level_off(&jet), None);
+
+    // 4. Prop plane parity with tick-delayed climb (`@1`).
+    let mut prop = make_plane(
+        1,
+        PlaneKind::Prop,
+        Coord::new(3, 5),
+        Direction::EAST,
+        5,
+        Destination::Exit(1),
+        false,
+    );
+    prop.delayed_altitude = Some(DelayedAltitude {
+        trigger: DelayTrigger::after_ticks(1),
+        action: AltitudeAction::Set(7),
+    });
+    state.clock = 0; // Tick 1 odd (idle, triggers); ticks 2 & 4 climb to (5,5)
+    assert_eq!(
+        state.simulate_altitude_level_off(&prop),
+        Some(AltitudeLevelOff {
+            pos: Coord::new(5, 5),
+            altitude: 7,
+        })
+    );
+    state.clock = 1; // Tick 2 even (moves to (4,5) level, triggers); ticks 4 & 6 climb to (6,5)
+    assert_eq!(
+        state.simulate_altitude_level_off(&prop),
+        Some(AltitudeLevelOff {
+            pos: Coord::new(6, 5),
+            altitude: 7,
+        })
+    );
+
+    // 5. Circling plane climbing 5->7 finishes on its 2nd orbit step.
+    let mut circling = make_plane(
+        2,
+        PlaneKind::Jet,
+        Coord::new(6, 5),
+        Direction::EAST,
+        5,
+        Destination::Exit(1),
+        false,
+    );
+    circling.heading_cmd = HeadingCommand::Circle(CircleDir::Right);
+    circling.target_altitude = 7;
+    // Move 1: turns S -> (6,6) alt 6; Move 2: turns W -> (5,6) alt 7!
+    assert_eq!(
+        state.simulate_altitude_level_off(&circling),
+        Some(AltitudeLevelOff {
+            pos: Coord::new(5, 6),
+            altitude: 7,
+        })
+    );
+}

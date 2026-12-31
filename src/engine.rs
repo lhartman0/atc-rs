@@ -3,9 +3,9 @@ use std::fmt;
 use crate::map::{AirspaceMap, Beacon, MAX_OBJECTS};
 use crate::rng::Rng;
 use crate::types::{
-    AirportCircleEntry, AltitudeAction, CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger,
-    DelayedAltitude, DelayedAltitudeStart, DelayedCommand, Destination, Direction, HeadingCommand,
-    NavTarget, PlaneKind, PlaneStatus, MAX_DIR,
+    AirportCircleEntry, AltitudeAction, AltitudeLevelOff, CircleDir, Coord, DelayLocation,
+    DelayOffset, DelayTrigger, DelayedAltitude, DelayedAltitudeStart, DelayedCommand, Destination,
+    Direction, HeadingCommand, NavTarget, PlaneKind, PlaneStatus, MAX_DIR,
 };
 
 pub const MAX_ALTITUDE: i32 = 9;
@@ -1185,6 +1185,68 @@ impl GameState {
             current_alt,
             target_alt,
         })
+    }
+
+    /// Return the grid cell and target altitude where a non-landing airborne altitude change
+    /// (immediate or delayed) completes along `plane`'s deterministic flight plan, or `None` if
+    /// `plane` is on the ground, already level with no pending altitude change, descending to 0
+    /// (landing), or leaves the arena before completing (completing directly on an Exit border
+    /// cell is included).
+    pub fn simulate_altitude_level_off(&self, plane: &Plane) -> Option<AltitudeLevelOff> {
+        if plane.on_ground || plane.altitude <= 0 {
+            return None;
+        }
+        let mut sim = plane.clone();
+        if sim.delayed_altitude.is_none()
+            && (sim.altitude == sim.target_altitude || sim.target_altitude == 0)
+        {
+            return None;
+        }
+        let mut sim_clock = self.clock;
+        let mut last_level_off: Option<AltitudeLevelOff> = None;
+        const MAX_PREVIEW_TICKS: u32 = 2048;
+        for _ in 0..MAX_PREVIEW_TICKS {
+            sim_clock = sim_clock.saturating_add(1);
+            let should_move = match sim.kind {
+                PlaneKind::Jet => true,
+                PlaneKind::Prop => sim_clock.is_multiple_of(2),
+            };
+            if should_move {
+                let prev_alt = sim.altitude;
+                Self::advance_plane_kinematics(&self.map, &mut sim);
+                if sim.altitude <= 0 {
+                    return None;
+                }
+                let in_valid_cell =
+                    self.map.is_inside_strict(sim.pos) || self.map.exit_at(sim.pos).is_some();
+                if sim.altitude != prev_alt && sim.altitude == sim.target_altitude {
+                    if in_valid_cell {
+                        last_level_off = Some(AltitudeLevelOff {
+                            pos: sim.pos,
+                            altitude: sim.altitude,
+                        });
+                    } else {
+                        last_level_off = None;
+                    }
+                    if sim.delayed_altitude.is_none() {
+                        return last_level_off;
+                    }
+                }
+                if !self.map.is_inside_strict(sim.pos) {
+                    return None;
+                }
+            }
+            Self::advance_plane_tick_delays(&mut sim);
+            if sim.delayed_altitude.is_none() {
+                if sim.target_altitude == 0 {
+                    return None;
+                }
+                if sim.altitude == sim.target_altitude {
+                    return last_level_off;
+                }
+            }
+        }
+        None
     }
 
     /// Returns `true` if `plane`'s current deterministic flight plan (including climbs/descents,

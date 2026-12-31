@@ -418,3 +418,10 @@ pub struct DelayedAltitudeStart {
     pub current_alt: i32,
     pub target_alt: i32,
 }
+
+/// Grid cell and final altitude where a non-landing airborne altitude change completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AltitudeLevelOff {
+    pub pos: Coord,
+    pub altitude: i32,
+}
