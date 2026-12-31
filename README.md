@@ -66,5 +66,5 @@ All commands begin with a plane letter (`a`–`z`, case-insensitive).
 | `?` | Show valid next keys |
 | `.` | Advance clock by one tick (works both while entering a command and on an empty prompt) |
 | `Enter` (empty) | Advance clock immediately (fast-forward) |
-| `>` (empty) | Fast-forward (animated) until the next plane arrives, a plane reports low fuel, or the game ends; any key stops (unless `-c`) |
+| `>` (empty) | Fast-forward (animated) until the next plane arrives, a plane reports low fuel or becomes marked, or the game ends; any key stops (unless `-c`) |
 | `Ctrl-L` / `Ctrl-C` | Redraw screen / Quit (`y/n` confirmation) |

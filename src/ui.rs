@@ -1090,8 +1090,8 @@ impl FastForward {
     }
 
     /// Advance one tick. Returns `true` (and writes a summary status) once a new plane has
-    /// spawned, an airborne plane newly reports low fuel, the game is over, or the safety cap is
-    /// reached.
+    /// spawned, an airborne plane newly reports low fuel or becomes marked, the game is over, or
+    /// the safety cap is reached.
     fn tick(&mut self, state: &mut GameState, last_status: &mut String) -> bool {
         let stop = state.fast_forward_tick(self.start_spawned);
         self.ticks += 1;
@@ -1105,6 +1105,10 @@ impl FastForward {
             }
             Some(FastForwardStop::LowFuel(letter)) => format!(
                 "Fast-forward stopped after {} ticks: plane {} is low on fuel",
+                self.ticks, letter
+            ),
+            Some(FastForwardStop::Marked(letter)) => format!(
+                "Fast-forward stopped after {} ticks: plane {} marked",
                 self.ticks, letter
             ),
             Some(FastForwardStop::GameOver) => format!("Fast-forwarded {} ticks", self.ticks),
@@ -2098,6 +2102,30 @@ mod tests {
             status,
             "Fast-forward stopped after 2 ticks: plane c is low on fuel"
         );
+
+        // Stops when an unmarked plane becomes marked (e.g. delayed beacon command triggers).
+        let mut state = GameState::new_empty(map.clone(), Rng::from_seed(5));
+        state.next_plane_tick = 10;
+        let mut d = make_plane(
+            3,
+            PlaneKind::Jet,
+            PlaneStatus::Unmarked,
+            Coord::new(11, 7),
+            7,
+            40,
+            Destination::Exit(6),
+            Destination::Exit(4),
+            false,
+        );
+        d.delayed = Some(crate::types::DelayedCommand {
+            location: DelayLocation::Beacon(0), // (12, 7) on default map
+            action: HeadingCommand::TurnTo(Direction::SOUTH),
+        });
+        state.airborne.push(d);
+        let mut ff = FastForward::start(&state, &mut status);
+        assert!(!ff.tick(&mut state, &mut status));
+        assert!(ff.tick(&mut state, &mut status));
+        assert_eq!(status, "Fast-forward stopped after 2 ticks: plane d marked");
 
         // Stops on game over (head-on collision).
         let mut state = GameState::new_empty(map.clone(), Rng::from_seed(5));

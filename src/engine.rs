@@ -1257,10 +1257,18 @@ impl GameState {
 
     /// Advance exactly one tick of a fast-forward session started when `planes_spawned` was
     /// `start_spawned`. Returns why the session should stop, if it should: the game ended, a plane
-    /// newly reported low fuel during this tick (takes priority over a simultaneous spawn), or a
-    /// new plane spawned. Planes already low on fuel before the tick do not stop it.
+    /// newly reported low fuel during this tick, an unmarked plane newly became marked (e.g., when
+    /// a delayed `@bN`/`@aN` command triggered), or a new plane spawned. Planes already low on fuel
+    /// or already marked before the tick do not stop it.
     pub fn fast_forward_tick(&mut self, start_spawned: u32) -> Option<FastForwardStop> {
         let low_before = self.low_fuel_letters();
+        let non_marked_before: Vec<char> = self
+            .airborne
+            .iter()
+            .filter(|p| p.status != PlaneStatus::Marked)
+            .map(Plane::letter)
+            .collect();
+        let spawned_before = self.planes_spawned;
         self.step();
         if self.is_over() {
             return Some(FastForwardStop::GameOver);
@@ -1272,6 +1280,26 @@ impl GameState {
         {
             return Some(FastForwardStop::LowFuel(letter));
         }
+        // Exclude a plane newly appended to `airborne` by spawning on this tick (which spawns
+        // Marked and is reported as `NewPlane`, even if its letter was just freed on the same tick).
+        let existing_airborne_len = if self.planes_spawned != spawned_before
+            && self
+                .airborne
+                .last()
+                .is_some_and(|p| Some(p.letter()) == self.last_spawned)
+        {
+            self.airborne.len().saturating_sub(1)
+        } else {
+            self.airborne.len()
+        };
+        if let Some(letter) = self.airborne[..existing_airborne_len]
+            .iter()
+            .filter(|p| p.status == PlaneStatus::Marked)
+            .map(Plane::letter)
+            .find(|l| non_marked_before.contains(l))
+        {
+            return Some(FastForwardStop::Marked(letter));
+        }
         if self.planes_spawned != start_spawned {
             return Some(FastForwardStop::NewPlane(self.last_spawned));
         }
@@ -1279,8 +1307,9 @@ impl GameState {
     }
 
     /// Advance the clock tick-by-tick until a new plane spawns, a plane newly reports low fuel,
-    /// the game ends, or `max_ticks` ticks have elapsed. Returns the number of ticks advanced and
-    /// the stop reason. Non-classic enhancement backing the interactive `>` command.
+    /// an unmarked plane becomes marked, the game ends, or `max_ticks` ticks have elapsed. Returns
+    /// the number of ticks advanced and the stop reason. Non-classic enhancement backing the
+    /// interactive `>` command.
     pub fn step_until_next_plane(&mut self, max_ticks: u32) -> (u32, FastForwardStop) {
         if self.is_over() {
             return (0, FastForwardStop::GameOver);
@@ -1304,6 +1333,8 @@ pub enum FastForwardStop {
     NewPlane(Option<char>),
     /// An airborne plane newly dropped to the low-fuel threshold.
     LowFuel(char),
+    /// An unmarked airborne plane newly became marked (e.g., delayed command triggered).
+    Marked(char),
     /// The game ended (collision, fuel exhaustion, illegal exit, ...).
     GameOver,
     /// The tick cap was reached without any other stop condition.
