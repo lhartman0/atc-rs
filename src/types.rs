@@ -250,31 +250,57 @@ impl fmt::Display for DelayLocation {
     }
 }
 
-/// Offset along the plane's flight path relative to a delayed beacon or airport.
+/// Offset along the plane's flight path relative to a delayed beacon or airport, in grid cells
+/// (negative = before reaching the anchor, `0` = directly over it, positive = after passing it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum DelayOffset {
-    /// One grid cell before reaching the beacon or airport (`-1`).
-    Before,
-    /// Directly over the beacon or airport (`0`).
-    #[default]
-    At,
-    /// One grid cell after passing the beacon or airport (`+1`).
-    After,
-}
+pub struct DelayOffset(i32);
 
 impl DelayOffset {
-    /// Signed step offset (`-1`, `0`, or `+1`) along the plane's flight heading.
+    /// Directly over the beacon or airport (`0`).
+    pub const AT: Self = Self(0);
+    /// One grid cell before reaching the beacon or airport (`-1`).
+    pub const BEFORE: Self = Self(-1);
+    /// One grid cell after passing the beacon or airport (`+1`).
+    pub const AFTER: Self = Self(1);
+
+    /// Construct a signed step offset (`< 0` before, `0` at, `> 0` after).
+    pub const fn new(steps: i32) -> Self {
+        Self(steps)
+    }
+
+    /// Construct an offset of `steps` grid cells before the anchor (`-steps`).
+    pub const fn before(steps: u32) -> Self {
+        Self(-(steps as i32))
+    }
+
+    /// Construct an offset of `steps` grid cells after the anchor (`+steps`).
+    pub const fn after(steps: u32) -> Self {
+        Self(steps as i32)
+    }
+
+    /// Signed step offset along the plane's flight heading (`< 0` before, `0` at, `> 0` after).
     pub const fn steps(self) -> i32 {
-        match self {
-            Self::Before => -1,
-            Self::At => 0,
-            Self::After => 1,
-        }
+        self.0
+    }
+
+    /// Returns `true` if the offset is `0` (directly over the anchor).
+    pub const fn is_at(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` if the offset triggers strictly before the anchor (`< 0`).
+    pub const fn is_before(self) -> bool {
+        self.0 < 0
+    }
+
+    /// Returns `true` if the offset triggers strictly after the anchor (`> 0`).
+    pub const fn is_after(self) -> bool {
+        self.0 > 0
     }
 
     /// Shift `anchor` by this offset along `dir`.
     pub const fn apply(self, anchor: Coord, dir: Direction) -> Coord {
-        let step = self.steps();
+        let step = self.0;
         if step == 0 {
             anchor
         } else {
@@ -283,17 +309,19 @@ impl DelayOffset {
         }
     }
 
-    /// Compact suffix for info-panel formatting (`"-1"`, `""`, or `"+1"`).
-    pub const fn info_suffix(self) -> &'static str {
-        match self {
-            Self::Before => "-1",
-            Self::At => "",
-            Self::After => "+1",
+    /// Compact suffix for info-panel formatting (`"-2"`, `"-1"`, `""`, `"+1"`, `"+2"`, ...).
+    pub fn info_suffix(self) -> String {
+        if self.0 < 0 {
+            format!("{}", self.0)
+        } else if self.0 > 0 {
+            format!("+{}", self.0)
+        } else {
+            String::new()
         }
     }
 }
 
-/// Trigger condition at which a delayed maneuver executes: either upon reaching (or 1 space
+/// Trigger condition at which a delayed maneuver executes: either upon reaching (or `n` spaces
 /// before/after) a beacon or airport along the flight path, or after `n` game clock ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DelayTrigger {
@@ -310,15 +338,15 @@ impl DelayTrigger {
     }
 
     pub const fn at(location: DelayLocation) -> Self {
-        Self::new(location, DelayOffset::At)
+        Self::new(location, DelayOffset::AT)
     }
 
     pub const fn before(location: DelayLocation) -> Self {
-        Self::new(location, DelayOffset::Before)
+        Self::new(location, DelayOffset::BEFORE)
     }
 
     pub const fn after(location: DelayLocation) -> Self {
-        Self::new(location, DelayOffset::After)
+        Self::new(location, DelayOffset::AFTER)
     }
 
     pub const fn after_ticks(ticks: u32) -> Self {

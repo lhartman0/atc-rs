@@ -834,23 +834,23 @@ impl GameState {
             plane.altitude -= 1;
         }
 
-        // Trigger location-based delayed heading command when reaching its trigger cell (over, 1
-        // before, or 1 after the beacon/airport, or at the holding-pattern entry cell for delayed
+        // Trigger location-based delayed heading command when reaching its trigger cell (over, or
+        // n cells before/after the beacon/airport, or at the holding-pattern entry cell for delayed
         // airport circles).
         if let Some(delayed) = plane.delayed {
             if let DelayTrigger::Location { location, offset } = delayed.trigger {
                 let triggered = match (location, offset, delayed.action) {
-                    (
-                        DelayLocation::Airport(idx),
-                        DelayOffset::At,
-                        HeadingCommand::Circle(circle_dir),
-                    ) => Self::airport_circle_entry_for_map(map, idx, plane.dir, circle_dir)
-                        .filter(|entry| entry.trigger_pos == plane.pos)
-                        .map(|entry| HeadingCommand::EnterCircle {
-                            dir: entry.entry_dir,
-                            steps: entry.entry_steps,
-                            circle_dir,
-                        }),
+                    (DelayLocation::Airport(idx), offset, HeadingCommand::Circle(circle_dir))
+                        if offset.is_at() =>
+                    {
+                        Self::airport_circle_entry_for_map(map, idx, plane.dir, circle_dir)
+                            .filter(|entry| entry.trigger_pos == plane.pos)
+                            .map(|entry| HeadingCommand::EnterCircle {
+                                dir: entry.entry_dir,
+                                steps: entry.entry_steps,
+                                circle_dir,
+                            })
+                    }
                     (DelayLocation::Beacon(idx), offset, action) => map
                         .beacons
                         .get(idx)
@@ -1054,9 +1054,9 @@ impl GameState {
         None
     }
 
-    /// Validate that a location-delayed altitude trigger (`@bN[ba]` / `@aN[ba]`) lies along
-    /// `plane`'s planned trajectory and strictly inside the arena. Returns the trigger cell and
-    /// the plane's projected altitude upon reaching it.
+    /// Validate that a location-delayed altitude trigger (`@bN` / `@aN` with optional before/after
+    /// offset) lies along `plane`'s planned trajectory and strictly inside the arena. Returns the
+    /// trigger cell and the plane's projected altitude upon reaching it.
     fn validate_delayed_altitude_location(
         &self,
         plane: &Plane,
@@ -1068,10 +1068,12 @@ impl GameState {
             DelayLocation::Beacon(_) => "Beacon",
             DelayLocation::Airport(_) => "Airport",
         };
-        let rel = match offset {
-            DelayOffset::Before => "before",
-            DelayOffset::At => "at",
-            DelayOffset::After => "after",
+        let rel = if offset.is_before() {
+            "before"
+        } else if offset.is_after() {
+            "after"
+        } else {
+            "at"
         };
         let outside_err = || {
             CommandError::new(format!(
@@ -1083,15 +1085,19 @@ impl GameState {
 
         let mut sim = plane.clone();
         sim.delayed_altitude = None;
+        let mut passed_before_trigger = false;
 
-        // Check immediate step-0 match for `Before` (plane is already 1 cell before the anchor).
-        if offset == DelayOffset::Before && sim.dir.is_in_flight_path(sim.pos, anchor_pos) {
+        // Check immediate step-0 match for `Before` (plane is already |offset| cells before anchor).
+        if offset.is_before() && sim.dir.is_in_flight_path(sim.pos, anchor_pos) {
             let trigger_pos = offset.apply(anchor_pos, sim.dir);
             if !self.map.is_inside_strict(trigger_pos) {
                 return Err(outside_err());
             }
             if sim.pos == trigger_pos {
                 return Ok((trigger_pos, sim.altitude));
+            }
+            if !sim.dir.is_in_flight_path(sim.pos, trigger_pos) {
+                passed_before_trigger = true;
             }
         }
 
@@ -1115,14 +1121,13 @@ impl GameState {
 
                 if sim.pos == anchor_pos {
                     visited_anchor = true;
-                    if offset == DelayOffset::At {
+                    if offset.is_at() {
                         if !self.map.is_inside_strict(sim.pos) {
                             return Err(outside_err());
                         }
                         return Ok((sim.pos, sim.altitude));
                     }
-                } else if ((offset == DelayOffset::Before)
-                    || (offset == DelayOffset::After && visited_anchor))
+                } else if (offset.is_before() || (offset.is_after() && visited_anchor))
                     && offset.apply(anchor_pos, sim.dir) == sim.pos
                 {
                     if !self.map.is_inside_strict(sim.pos) {
@@ -1132,10 +1137,24 @@ impl GameState {
                 }
 
                 if !self.map.is_inside_strict(sim.pos) {
+                    if offset.is_after()
+                        && visited_anchor
+                        && sim.dir.is_in_flight_path(anchor_pos, sim.pos)
+                        && !self.map.is_inside_strict(offset.apply(anchor_pos, sim.dir))
+                    {
+                        return Err(outside_err());
+                    }
                     break;
                 }
             }
             Self::advance_plane_tick_delays(&mut sim);
+        }
+
+        if passed_before_trigger {
+            return Err(CommandError::new(format!(
+                "Trigger cell before {} is behind plane",
+                label.to_ascii_lowercase()
+            )));
         }
 
         Err(CommandError::new(format!(
@@ -1498,7 +1517,7 @@ impl GameState {
                                 "Delayed airport commands are disabled in classic mode",
                             ));
                         }
-                        if offset != DelayOffset::At {
+                        if !offset.is_at() {
                             return Err(CommandError::new(
                                 "Before/after delayed commands are disabled in classic mode",
                             ));
@@ -1509,10 +1528,10 @@ impl GameState {
                         PlaneCommand::Circle {
                             at: Some(DelayTrigger::Location {
                                 location: DelayLocation::Airport(_),
-                                offset: DelayOffset::Before | DelayOffset::After,
+                                offset,
                             }),
                             ..
-                        }
+                        } if !offset.is_at()
                     ) {
                         return Err(CommandError::new(
                             "Before/after offset is not supported for delayed airport circles",
@@ -1523,16 +1542,15 @@ impl GameState {
                         DelayLocation::Beacon(_) => "Beacon",
                         DelayLocation::Airport(_) => "Airport",
                     };
-                    let anchor_on_path = match offset {
-                        DelayOffset::At | DelayOffset::Before => plane_snapshot
+                    let anchor_on_path = if offset.is_after() {
+                        plane_snapshot.pos == anchor_pos
+                            || plane_snapshot
+                                .dir
+                                .is_in_flight_path(plane_snapshot.pos, anchor_pos)
+                    } else {
+                        plane_snapshot
                             .dir
-                            .is_in_flight_path(plane_snapshot.pos, anchor_pos),
-                        DelayOffset::After => {
-                            plane_snapshot.pos == anchor_pos
-                                || plane_snapshot
-                                    .dir
-                                    .is_in_flight_path(plane_snapshot.pos, anchor_pos)
-                        }
+                            .is_in_flight_path(plane_snapshot.pos, anchor_pos)
                     };
                     if !anchor_on_path {
                         return Err(CommandError::new(format!(
@@ -1542,14 +1560,27 @@ impl GameState {
                     }
                     let trigger_pos = offset.apply(anchor_pos, plane_snapshot.dir);
                     if !self.map.is_inside_strict(trigger_pos) {
-                        let rel = match offset {
-                            DelayOffset::Before => "before",
-                            DelayOffset::At => "at",
-                            DelayOffset::After => "after",
+                        let rel = if offset.is_before() {
+                            "before"
+                        } else if offset.is_after() {
+                            "after"
+                        } else {
+                            "at"
                         };
                         return Err(CommandError::new(format!(
                             "Trigger cell {} {} is outside the arena",
                             rel,
+                            label.to_ascii_lowercase()
+                        )));
+                    }
+                    if offset.is_before()
+                        && plane_snapshot.pos != trigger_pos
+                        && !plane_snapshot
+                            .dir
+                            .is_in_flight_path(plane_snapshot.pos, trigger_pos)
+                    {
+                        return Err(CommandError::new(format!(
+                            "Trigger cell before {} is behind plane",
                             label.to_ascii_lowercase()
                         )));
                     }
@@ -1558,21 +1589,23 @@ impl GameState {
                         at:
                             Some(DelayTrigger::Location {
                                 location: DelayLocation::Airport(idx),
-                                offset: DelayOffset::At,
+                                offset,
                             }),
                     } = &cmd
                     {
-                        if let Some(entry) =
-                            self.airport_circle_entry(*idx, plane_snapshot.dir, *dir)
-                        {
-                            if plane_snapshot.pos != entry.trigger_pos
-                                && !plane_snapshot
-                                    .dir
-                                    .is_in_flight_path(plane_snapshot.pos, entry.trigger_pos)
+                        if offset.is_at() {
+                            if let Some(entry) =
+                                self.airport_circle_entry(*idx, plane_snapshot.dir, *dir)
                             {
-                                return Err(CommandError::new(
-                                    "Too close to airport to enter holding pattern",
-                                ));
+                                if plane_snapshot.pos != entry.trigger_pos
+                                    && !plane_snapshot
+                                        .dir
+                                        .is_in_flight_path(plane_snapshot.pos, entry.trigger_pos)
+                                {
+                                    return Err(CommandError::new(
+                                        "Too close to airport to enter holding pattern",
+                                    ));
+                                }
                             }
                         }
                     }

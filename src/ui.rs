@@ -18,7 +18,7 @@ use crate::engine::{
 };
 use crate::map::{AirspaceMap, MAX_OBJECTS};
 use crate::types::{
-    AltitudeLevelOff, CircleDir, Coord, DelayLocation, DelayOffset, DelayTrigger, DelayedAltitude,
+    AltitudeLevelOff, CircleDir, Coord, DelayLocation, DelayTrigger, DelayedAltitude,
     DelayedAltitudeStart, DelayedCommand, Destination, Direction, HeadingCommand, NavTarget,
     PlaneKind, PlaneStatus,
 };
@@ -474,15 +474,18 @@ fn command_preview(
                         }
                         if let (
                             DelayLocation::Airport(idx),
-                            DelayOffset::At,
+                            offset,
                             HeadingCommand::Circle(circle_dir),
                         ) = (location, offset, delayed.action)
                         {
-                            if let Some(entry) =
-                                state.airport_circle_entry(idx, plane.dir, circle_dir)
-                            {
-                                let remaining_steps =
-                                    if plane.dir.is_in_flight_path(plane.pos, entry.trigger_pos) {
+                            if offset.is_at() {
+                                if let Some(entry) =
+                                    state.airport_circle_entry(idx, plane.dir, circle_dir)
+                                {
+                                    let remaining_steps = if plane
+                                        .dir
+                                        .is_in_flight_path(plane.pos, entry.trigger_pos)
+                                    {
                                         preview.existing_rays.push(PreviewRay {
                                             origin: plane.pos,
                                             entry_dir: plane.dir,
@@ -497,19 +500,20 @@ fn command_preview(
                                     } else {
                                         touchdown_steps
                                     };
-                                if remaining_steps != Some(0) {
-                                    preview.existing_circles.push(PreviewCircle {
-                                        origin: entry.trigger_pos,
-                                        entry_dir: entry.entry_dir,
-                                        circle_dir,
-                                        pre_steps: entry.entry_steps,
-                                        draw_origin: entry.entry_steps == 1
-                                            && entry.trigger_pos != anchor_pos,
-                                        max_steps: None,
-                                        touchdown_steps: remaining_steps,
-                                    });
+                                    if remaining_steps != Some(0) {
+                                        preview.existing_circles.push(PreviewCircle {
+                                            origin: entry.trigger_pos,
+                                            entry_dir: entry.entry_dir,
+                                            circle_dir,
+                                            pre_steps: entry.entry_steps,
+                                            draw_origin: entry.entry_steps == 1
+                                                && entry.trigger_pos != anchor_pos,
+                                            max_steps: None,
+                                            touchdown_steps: remaining_steps,
+                                        });
+                                    }
+                                    return;
                                 }
-                                return;
                             }
                         }
                         let trigger_pos = offset.apply(anchor_pos, plane.dir);
@@ -524,7 +528,7 @@ fn command_preview(
                                 entry_dir: plane.dir,
                                 dir: plane.dir,
                                 stop_at: Some(trigger_pos),
-                                stop_inclusive: offset != DelayOffset::At && !is_circle,
+                                stop_inclusive: !offset.is_at() && !is_circle,
                                 max_steps: None,
                                 touchdown_steps,
                             });
@@ -534,7 +538,7 @@ fn command_preview(
                             touchdown_steps
                         };
                         if remaining_steps != Some(0) && state.map.is_inside_strict(trigger_pos) {
-                            let draw_origin = offset != DelayOffset::At && trigger_pos != plane.pos;
+                            let draw_origin = !offset.is_at() && trigger_pos != plane.pos;
                             match delayed.action {
                                 HeadingCommand::TurnTo(dir) => {
                                     preview.existing_rays.push(PreviewRay {
@@ -695,13 +699,20 @@ fn command_preview(
                 let anchor_pos = state.resolve_nav_target(nav).ok()?;
                 preview.active_delay_target = Some(nav);
                 let trigger_pos = offset.apply(anchor_pos, plane.dir);
+                if offset.is_before()
+                    && plane.dir.is_in_flight_path(plane.pos, anchor_pos)
+                    && plane.pos != trigger_pos
+                    && !plane.dir.is_in_flight_path(plane.pos, trigger_pos)
+                {
+                    return None;
+                }
                 let remaining_steps = if plane.dir.is_in_flight_path(plane.pos, trigger_pos) {
                     preview.existing_rays.push(PreviewRay {
                         origin: plane.pos,
                         entry_dir: plane.dir,
                         dir: plane.dir,
                         stop_at: Some(trigger_pos),
-                        stop_inclusive: stop_inclusive_on_offset && offset != DelayOffset::At,
+                        stop_inclusive: stop_inclusive_on_offset && !offset.is_at(),
                         max_steps: None,
                         touchdown_steps,
                     });
@@ -713,7 +724,7 @@ fn command_preview(
                 if !state.map.is_inside_strict(trigger_pos) {
                     return None;
                 }
-                let draw_origin = offset != DelayOffset::At && trigger_pos != plane.pos;
+                let draw_origin = !offset.is_at() && trigger_pos != plane.pos;
                 Some((trigger_pos, plane.dir, remaining_steps, draw_origin))
             }
             Some(DelayTrigger::AfterTicks(ticks)) => {
@@ -809,9 +820,9 @@ fn command_preview(
             at:
                 Some(DelayTrigger::Location {
                     location: DelayLocation::Airport(idx),
-                    offset: DelayOffset::At,
+                    offset,
                 }),
-        } => {
+        } if offset.is_at() => {
             if let (Ok(airport_pos), Some(entry)) = (
                 state.resolve_nav_target(NavTarget::Airport(idx)),
                 state.airport_circle_entry(idx, plane.dir, dir),
@@ -1785,12 +1796,16 @@ fn handle_key<W: Write>(
             SubmitOutcome::Incomplete(_) => {}
         },
         KeyCode::Up if !key.modifiers.contains(KeyModifiers::ALT) => {
-            let step = delay_tick_step(state, input);
-            input.adjust_delay_ticks(step);
+            if !input.adjust_delay_offset(1) {
+                let step = delay_tick_step(state, input);
+                input.adjust_delay_ticks(step);
+            }
         }
         KeyCode::Down if !key.modifiers.contains(KeyModifiers::ALT) => {
-            let step = delay_tick_step(state, input);
-            input.adjust_delay_ticks(-step);
+            if !input.adjust_delay_offset(-1) {
+                let step = delay_tick_step(state, input);
+                input.adjust_delay_ticks(-step);
+            }
         }
         KeyCode::Char(ch) => {
             input.push_char(ch);
@@ -2339,7 +2354,7 @@ mod tests {
     use crate::engine::GameOverReason;
     use crate::map::{load_builtin_map, parse_map};
     use crate::rng::Rng;
-    use crate::types::{Direction, HeadingCommand, PlaneKind};
+    use crate::types::{DelayOffset, Direction, HeadingCommand, PlaneKind};
 
     #[allow(clippy::too_many_arguments)]
     fn make_plane(
@@ -6507,10 +6522,13 @@ airport: (6 7 w);
         };
         let mut input = CommandInput::new();
 
-        // 1. Active preview: turn NORTH 1 before beacon #0 (trigger at (5, 4)).
-        for ch in ['a', 't', 'w', '@', 'b', '0', 'b'] {
+        // 1. Active preview: turn NORTH 1 before beacon #0 (trigger at (5, 4)) and 2 before ((4, 4)).
+        for ch in ['a', 't', 'w', '@', 'b', '0'] {
             assert!(input.push_char(ch));
         }
+        assert!(!input.push_char('b'));
+        assert!(!input.push_char('a'));
+        assert!(input.adjust_delay_offset(-1));
         let prev_before = command_preview(&state, &input, cursor, false, opts_on);
         let grid_before = build_radar_cells(&state, Some('a'), &prev_before);
         // Referenced beacon *0 stays highlighted bold red.
@@ -6527,9 +6545,26 @@ airport: (6 7 w);
         // Cells north of beacon itself (6, 3) are untouched.
         assert_eq!(grid_before[3][6].style, CellStyle::EmptyDot);
 
-        // 2. Active preview: turn SOUTH 1 after beacon #0 (trigger at (7, 4)).
+        // Decrement again -> 2 before beacon #0 (trigger at (4, 4)).
+        assert!(input.adjust_delay_offset(-1));
+        let prev_before2 = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_before2 = build_radar_cells(&state, Some('a'), &prev_before2);
+        assert_eq!(grid_before2[4][6].style, CellStyle::PreviewTarget);
+        assert_eq!(grid_before2[4][4].style, CellStyle::ExistingLine);
+        assert_eq!(grid_before2[3][4].style, CellStyle::PreviewLine);
+        assert_eq!(grid_before2[3][4].chars, ['|', ' ']);
+        assert_eq!(grid_before2[3][5].style, CellStyle::EmptyDot);
+
+        // Scrubbing Down past the plane's current position (5 before -> (1, 4), behind plane at (2, 4))
+        // suppresses the invalid outgoing red ray while keeping the beacon highlighted.
+        assert!(input.adjust_delay_offset(-3));
+        let prev_behind = command_preview(&state, &input, cursor, false, opts_on);
+        assert!(prev_behind.active_ray.is_none());
+        assert_eq!(prev_behind.active_delay_target, Some(NavTarget::Beacon(0)));
+
+        // 2. Active preview: turn NORTH 1 after (7, 4) and 2 after (8, 4) beacon #0.
         input.backspace();
-        assert!(input.push_char('a'));
+        assert!(input.adjust_delay_offset(1));
         let prev_after = command_preview(&state, &input, cursor, false, opts_on);
         let grid_after = build_radar_cells(&state, Some('a'), &prev_after);
         assert_eq!(grid_after[4][6].style, CellStyle::PreviewTarget);
@@ -6541,11 +6576,19 @@ airport: (6 7 w);
         assert_eq!(grid_after[3][7].style, CellStyle::PreviewLine);
         assert_eq!(grid_after[3][7].chars, ['|', ' ']);
 
+        assert!(input.adjust_delay_offset(1));
+        let prev_after2 = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_after2 = build_radar_cells(&state, Some('a'), &prev_after2);
+        assert_eq!(grid_after2[4][8].style, CellStyle::ExistingLine);
+        assert_eq!(grid_after2[3][8].style, CellStyle::PreviewLine);
+        assert_eq!(grid_after2[3][8].chars, ['|', ' ']);
+
         // 3. Active preview: TurnTowards exit #2 (5, 0) 1 before beacon #0 -> aims straight NORTH from (5, 4).
         input.clear();
-        for ch in ['a', 't', 't', 'e', '2', '@', 'b', '0', 'b'] {
+        for ch in ['a', 't', 't', 'e', '2', '@', 'b', '0'] {
             assert!(input.push_char(ch));
         }
+        assert!(input.adjust_delay_offset(-1));
         let prev_tt = command_preview(&state, &input, cursor, false, opts_on);
         let grid_tt = build_radar_cells(&state, Some('a'), &prev_tt);
         assert_eq!(grid_tt[4][6].style, CellStyle::PreviewTarget);
@@ -6556,9 +6599,10 @@ airport: (6 7 w);
 
         // 4. Active preview: Circle right 1 before beacon #0 -> shifted trigger cell (5, 4) drawn as red 'o '.
         input.clear();
-        for ch in ['a', 'c', 'r', '@', 'b', '0', 'b'] {
+        for ch in ['a', 'c', 'r', '@', 'b', '0'] {
             assert!(input.push_char(ch));
         }
+        assert!(input.adjust_delay_offset(-1));
         let prev_circ = command_preview(&state, &input, cursor, false, opts_on);
         let grid_circ = build_radar_cells(&state, Some('a'), &prev_circ);
         assert_eq!(grid_circ[4][6].style, CellStyle::PreviewTarget);
@@ -6576,16 +6620,17 @@ airport: (6 7 w);
         // 5. Out-of-bounds trigger cell (1 after beacon *1 at (10, 4) = border (11, 4)):
         // suppresses outgoing red ray instead of drawing along the border.
         input.clear();
-        for ch in ['a', 't', 'w', '@', 'b', '1', 'a'] {
+        for ch in ['a', 't', 'w', '@', 'b', '1'] {
             assert!(input.push_char(ch));
         }
+        assert!(input.adjust_delay_offset(1));
         let prev_oob = command_preview(&state, &input, cursor, false, opts_on);
         assert!(prev_oob.active_ray.is_none());
         assert_eq!(prev_oob.active_delay_target, Some(NavTarget::Beacon(1)));
 
         // 6. Existing queued delayed before/after commands render in magenta.
         state.airborne[0].delayed = Some(DelayedCommand {
-            trigger: DelayTrigger::before(DelayLocation::Beacon(0)),
+            trigger: DelayTrigger::new(DelayLocation::Beacon(0), DelayOffset::before(2)),
             action: HeadingCommand::TurnTo(Direction::NORTH),
         });
         input.clear();
@@ -6593,8 +6638,8 @@ airport: (6 7 w);
         let prev_existing = command_preview(&state, &input, cursor, false, opts_on);
         let grid_existing = build_radar_cells(&state, Some('a'), &prev_existing);
         assert_eq!(grid_existing[4][6].style, CellStyle::ExistingTarget);
-        assert_eq!(grid_existing[4][5].style, CellStyle::ExistingLine);
-        assert_eq!(grid_existing[3][5].style, CellStyle::ExistingLine);
+        assert_eq!(grid_existing[4][4].style, CellStyle::ExistingLine);
+        assert_eq!(grid_existing[3][4].style, CellStyle::ExistingLine);
 
         // Existing queued delayed circle with offset + touchdown right back on trigger cell (step 4).
         state.airborne[0].pos = Coord::new(3, 4);
@@ -6609,7 +6654,8 @@ airport: (6 7 w);
         assert_eq!(grid_circ_td[4][5].chars, ['>', '<']);
         assert_eq!(grid_circ_td[4][5].style, CellStyle::Touchdown);
 
-        // 7. Interactive submit reports the rewritten preposition in status bar.
+        // 7. Interactive Up/Down arrow keys adjust location offsets by 1 space (including on props)
+        //    and submit reports the rewritten multi-step preposition in status bar.
         state.airborne[0].pos = Coord::new(2, 4);
         state.airborne[0].altitude = 5;
         state.airborne[0].target_altitude = 5;
@@ -6621,7 +6667,69 @@ airport: (6 7 w);
         let mut last_tick = Instant::now();
         let mut ff = None;
         let mut sink = Vec::new();
-        for ch in ['a', 't', 'w', '@', 'b', '0', 'b'] {
+        for ch in ['a', 't', 'w', '@', 'b', '0'] {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor_mut,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut ff,
+                &mut sink,
+            )
+            .unwrap();
+        }
+        // Down x3 -> 3 before, then Up x1 -> 2 before; Alt+Down is ignored.
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Up] {
+            handle_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &mut state,
+                &mut input,
+                &mut cursor_mut,
+                &mut confirm_quit,
+                &mut last_status,
+                &mut last_tick,
+                &mut ff,
+                &mut sink,
+            )
+            .unwrap();
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+            &mut state,
+            &mut input,
+            &mut cursor_mut,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor_mut,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(last_status, "Sent: a: turn 0 2 before beacon #0");
+        assert_eq!(
+            state.find_plane('a').unwrap().info_command_string(),
+            "0 @ b0-2"
+        );
+
+        // Prop planes still step location offsets by 1 cell per Up/Down press (not 2).
+        state.airborne[0].kind = PlaneKind::Prop;
+        state.airborne[0].delayed = None;
+        for ch in ['a', 't', 'w', '@', 'b', '0'] {
             handle_key(
                 KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
                 &mut state,
@@ -6636,6 +6744,32 @@ airport: (6 7 w);
             .unwrap();
         }
         handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor_mut,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: turn 0 1 after beacon #0");
+        handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &mut state,
+            &mut input,
+            &mut cursor_mut,
+            &mut confirm_quit,
+            &mut last_status,
+            &mut last_tick,
+            &mut ff,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(input.display_text(), "a: turn 0 2 after beacon #0");
+        handle_key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
             &mut input,
@@ -6647,10 +6781,10 @@ airport: (6 7 w);
             &mut sink,
         )
         .unwrap();
-        assert_eq!(last_status, "Sent: a: turn 0 1 before beacon #0");
+        assert_eq!(last_status, "Sent: a: turn 0 2 after beacon #0");
         assert_eq!(
             state.find_plane('a').unwrap().info_command_string(),
-            "0 @ b0-1"
+            "0 @ b0+2"
         );
     }
 
@@ -6899,12 +7033,14 @@ airport: (6 7 w);
         assert_eq!(grid_same[4][6].chars, ['→', '3']);
         assert_eq!(grid_same[4][6].style, CellStyle::PreviewAltitude);
 
-        // 3. Pending beacon-offset delayed altitude (`aa0@b0b`) marks `(6,4)` with `↓0` (`PreviewAltitude`)
-        //    while keeping Beacon 0 `(7,4)` highlighted as `PreviewTarget` (and no `=0` since landing).
+        // 3. Pending beacon-offset delayed altitude (`aa0@b0` + Down) marks `(6,4)` with `↓0`
+        //    (`PreviewAltitude`) while keeping Beacon 0 `(7,4)` highlighted as `PreviewTarget`
+        //    (and no `=0` since landing).
         input.clear();
-        for ch in ['a', 'a', '0', '@', 'b', '0', 'b'] {
+        for ch in ['a', 'a', '0', '@', 'b', '0'] {
             assert!(input.push_char(ch));
         }
+        assert!(input.adjust_delay_offset(-1));
         let prev_b0b = command_preview(&state, &input, cursor, false, opts_on);
         assert!(prev_b0b.active_altitude_end.is_none());
         let grid_b0b = build_radar_cells(&state, Some('a'), &prev_b0b);
@@ -6912,6 +7048,13 @@ airport: (6 7 w);
         assert_eq!(grid_b0b[4][6].style, CellStyle::PreviewAltitude);
         assert_eq!(grid_b0b[4][7].chars, ['*', '0']);
         assert_eq!(grid_b0b[4][7].style, CellStyle::PreviewTarget);
+
+        // Decrement again -> 2 before Beacon 0 marks `(5,4)` with `↓0`.
+        assert!(input.adjust_delay_offset(-1));
+        let prev_b0b2 = command_preview(&state, &input, cursor, false, opts_on);
+        let grid_b0b2 = build_radar_cells(&state, Some('a'), &prev_b0b2);
+        assert_eq!(grid_b0b2[4][5].chars, ['↓', '0']);
+        assert_eq!(grid_b0b2[4][5].style, CellStyle::PreviewAltitude);
 
         // 4. Queued delayed altitude renders BOTH start (`↑5`) and completion (`=5`) in Magenta
         //    (`ExistingAltitude`), tracks a pending turn live, and hides on immediate `aa0` / `aa3`.
