@@ -4228,6 +4228,20 @@ airport: (6 8 w);
         on_ground: false,
     };
 
+    let parse_with_offset = |input: &str, offset: i32| -> (char, PlaneCommand) {
+        let mut ci = CommandInput::new();
+        for ch in input.chars() {
+            assert!(ci.push_char(ch), "unexpected char '{}' in '{}'", ch, input);
+        }
+        if offset != 0 {
+            assert!(ci.adjust_delay_offset(offset));
+        }
+        match ci.submit() {
+            SubmitOutcome::Command { plane, command } => (plane, command),
+            other => panic!("expected command for '{}', got {:?}", input, other),
+        }
+    };
+
     // 1. Delayed turn 1 space BEFORE beacon #0 (6, 5) -> triggers at (5, 5), heading NORTH into Exit 2 (5, 0).
     let mut state = GameState::new_empty(map.clone(), Rng::from_seed(1));
     state.airborne.push(make_jet(
@@ -4237,7 +4251,7 @@ airport: (6 8 w);
         9,
         Destination::Exit(2),
     ));
-    let (pl, cmd) = CommandInput::parse_str("atw@b0b").unwrap();
+    let (pl, cmd) = parse_with_offset("atw@b0", -1);
     state.apply_command(pl, cmd).unwrap();
     assert_eq!(
         state.find_plane('a').unwrap().info_command_string(),
@@ -4260,6 +4274,53 @@ airport: (6 8 w);
     assert!(!state.is_over());
     assert_eq!(state.safe_planes, 1);
 
+    // 1b. Multi-step BEFORE (2 before beacon #0 (6, 5) -> triggers at (4, 5)) and
+    //     multi-step AFTER (3 after beacon #0 (6, 5) -> triggers at (9, 5)).
+    let mut multi = GameState::new_empty(map.clone(), Rng::from_seed(11));
+    multi.airborne.push(make_jet(
+        0,
+        Coord::new(2, 5),
+        Direction::EAST,
+        5,
+        Destination::Exit(2),
+    ));
+    let (pl, cmd) = parse_with_offset("atw@b0", -2);
+    multi.apply_command(pl, cmd).unwrap();
+    assert_eq!(
+        multi.find_plane('a').unwrap().info_command_string(),
+        "0 @ b0-2"
+    );
+    multi.step(); // (2,5) -> (3,5)
+    multi.step(); // (3,5) -> (4,5)
+    assert!(multi.find_plane('a').unwrap().delayed.is_some());
+    multi.step(); // triggers at (4,5), turns NORTH -> (4,4)
+    assert_eq!(multi.find_plane('a').unwrap().pos, Coord::new(4, 4));
+    assert_eq!(multi.find_plane('a').unwrap().dir, Direction::NORTH);
+    assert!(multi.find_plane('a').unwrap().delayed.is_none());
+
+    multi.airborne[0].pos = Coord::new(5, 5);
+    multi.airborne[0].dir = Direction::EAST;
+    let (pl, cmd) = parse_with_offset("atx@b0", 3);
+    multi.apply_command(pl, cmd).unwrap();
+    assert_eq!(
+        multi.find_plane('a').unwrap().info_command_string(),
+        "180 @ b0+3"
+    );
+    for expected in [
+        Coord::new(6, 5),
+        Coord::new(7, 5),
+        Coord::new(8, 5),
+        Coord::new(9, 5),
+    ] {
+        multi.step();
+        assert_eq!(multi.find_plane('a').unwrap().pos, expected);
+        assert!(multi.find_plane('a').unwrap().delayed.is_some());
+    }
+    multi.step(); // triggers at (9,5), turns SOUTH -> (9,6)
+    assert_eq!(multi.find_plane('a').unwrap().pos, Coord::new(9, 6));
+    assert_eq!(multi.find_plane('a').unwrap().dir, Direction::SOUTH);
+    assert!(multi.find_plane('a').unwrap().delayed.is_none());
+
     // 2. Delayed turn 1 space AFTER beacon #0 (6, 5) -> triggers at (7, 5), heading SOUTH into Exit 3 (7, 11).
     let mut state = GameState::new_empty(map.clone(), Rng::from_seed(2));
     state.airborne.push(make_jet(
@@ -4269,7 +4330,7 @@ airport: (6 8 w);
         9,
         Destination::Exit(3),
     ));
-    let (pl, cmd) = CommandInput::parse_str("atx@b0a").unwrap();
+    let (pl, cmd) = parse_with_offset("atx@b0", 1);
     state.apply_command(pl, cmd).unwrap();
     assert_eq!(
         state.find_plane('a').unwrap().info_command_string(),
@@ -4287,7 +4348,7 @@ airport: (6 8 w);
     assert!(state.find_plane('a').unwrap().delayed.is_none());
 
     // 3. Diagonal flight path: plane flying NE toward beacon #0 (6, 5) from (3, 8).
-    // 1 before = (5, 6); 1 after = (7, 4).
+    // 1 before = (5, 6); 2 before = (4, 7).
     let mut diag = GameState::new_empty(map.clone(), Rng::from_seed(3));
     diag.airborne.push(make_jet(
         0,
@@ -4296,7 +4357,7 @@ airport: (6 8 w);
         6,
         Destination::Exit(1),
     ));
-    let (pl, cmd) = CommandInput::parse_str("atd@b0b").unwrap();
+    let (pl, cmd) = parse_with_offset("atd@b0", -1);
     diag.apply_command(pl, cmd).unwrap();
     diag.step(); // (4, 7)
     diag.step(); // (5, 6)
@@ -4314,7 +4375,7 @@ airport: (6 8 w);
         5,
         Destination::Exit(2),
     ));
-    let (pl, cmd) = CommandInput::parse_str("atw@a0b").unwrap();
+    let (pl, cmd) = parse_with_offset("atw@a0", -1);
     apt.apply_command(pl, cmd).unwrap();
     assert_eq!(
         apt.find_plane('a').unwrap().info_command_string(),
@@ -4327,7 +4388,7 @@ airport: (6 8 w);
     assert_eq!(apt.find_plane('a').unwrap().dir, Direction::NORTH);
 
     // 5. Proximity edge cases:
-    // 5a. "Before" when already 1 cell before beacon #0 (at (5, 5)): accepted, triggers on next move.
+    // 5a. "Before" when already |offset| cells before beacon #0 (at (5, 5)): accepted, triggers on next move.
     let mut prox = GameState::new_empty(map.clone(), Rng::from_seed(5));
     prox.airborne.push(make_jet(
         0,
@@ -4336,22 +4397,30 @@ airport: (6 8 w);
         5,
         Destination::Exit(2),
     ));
-    let (pl, cmd) = CommandInput::parse_str("atw@b0b").unwrap();
+    let (pl, cmd) = parse_with_offset("atw@b0", -1);
     prox.apply_command(pl, cmd).unwrap();
     prox.step();
     assert_eq!(prox.find_plane('a').unwrap().pos, Coord::new(5, 4));
     assert_eq!(prox.find_plane('a').unwrap().dir, Direction::NORTH);
 
-    // 5b. "Before" when already ON beacon #0 (at (6, 5)): rejected (trigger (5, 5) is behind).
+    // 5a2. Multi-step "Before" whose trigger cell lies behind the plane (plane at (4, 5), 3 before b0 = (3, 5)): rejected.
+    prox.airborne[0].pos = Coord::new(4, 5);
+    prox.airborne[0].dir = Direction::EAST;
+    let err = prox
+        .apply_command('a', parse_with_offset("atw@b0", -3).1)
+        .unwrap_err();
+    assert_eq!(err.message, "Trigger cell before beacon is behind plane");
+
+    // 5b. "Before" when already ON beacon #0 (at (6, 5)): rejected (beacon not strictly ahead).
     prox.airborne[0].pos = Coord::new(6, 5);
     prox.airborne[0].dir = Direction::EAST;
     let err = prox
-        .apply_command('a', CommandInput::parse_str("atw@b0b").unwrap().1)
+        .apply_command('a', parse_with_offset("atw@b0", -1).1)
         .unwrap_err();
     assert_eq!(err.message, "Beacon is not in flight path");
 
     // 5c. "After" when currently ON beacon #0 (at (6, 5)): accepted, triggers at (7, 5).
-    prox.apply_command('a', CommandInput::parse_str("atx@b0a").unwrap().1)
+    prox.apply_command('a', parse_with_offset("atx@b0", 1).1)
         .unwrap();
     prox.step(); // (6,5) -> (7,5)
     assert_eq!(prox.find_plane('a').unwrap().pos, Coord::new(7, 5));
@@ -4360,11 +4429,18 @@ airport: (6 8 w);
     assert_eq!(prox.find_plane('a').unwrap().pos, Coord::new(7, 6));
     assert_eq!(prox.find_plane('a').unwrap().dir, Direction::SOUTH);
 
-    // 5d. "After" when 1 cell past beacon #2 (12, 5) is on border (13, 5): rejected.
+    // 5d. "After" when 1 or more cells past beacon #2 (12, 5) is on/beyond border (13, 5): rejected.
     prox.airborne[0].pos = Coord::new(10, 5);
     prox.airborne[0].dir = Direction::EAST;
     let err = prox
-        .apply_command('a', CommandInput::parse_str("atw@b2a").unwrap().1)
+        .apply_command('a', parse_with_offset("atw@b2", 1).1)
+        .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Trigger cell after beacon is outside the arena"
+    );
+    let err = prox
+        .apply_command('a', parse_with_offset("atw@b2", 3).1)
         .unwrap_err();
     assert_eq!(
         err.message,
@@ -4376,7 +4452,7 @@ airport: (6 8 w);
     prox.airborne[0].pos = Coord::new(0, 5);
     prox.airborne[0].dir = Direction::EAST;
     let err = prox
-        .apply_command('a', CommandInput::parse_str("atw@b1b").unwrap().1)
+        .apply_command('a', parse_with_offset("atw@b1", -1).1)
         .unwrap_err();
     assert_eq!(
         err.message,
@@ -4394,7 +4470,7 @@ airport: (6 8 w);
         9,
         Destination::Exit(2),
     ));
-    let (pl, cmd) = CommandInput::parse_str("atte2@b0b").unwrap();
+    let (pl, cmd) = parse_with_offset("atte2@b0", -1);
     tt_state.apply_command(pl, cmd).unwrap();
     assert_eq!(
         tt_state.find_plane('a').unwrap().delayed.unwrap().action,
@@ -4410,7 +4486,7 @@ airport: (6 8 w);
         5,
         Destination::Exit(1),
     ));
-    let (pl, cmd) = CommandInput::parse_str("acl@b0b").unwrap();
+    let (pl, cmd) = parse_with_offset("acl@b0", -1);
     circ.apply_command(pl, cmd).unwrap();
     assert_eq!(
         circ.find_plane('a').unwrap().info_command_string(),
@@ -4457,7 +4533,12 @@ airport: (6 8 w);
         5,
         Destination::Airport(0),
     ));
-    for offset in [DelayOffset::Before, DelayOffset::After] {
+    for offset in [
+        DelayOffset::BEFORE,
+        DelayOffset::AFTER,
+        DelayOffset::before(2),
+        DelayOffset::after(3),
+    ] {
         let err = apt_circ
             .apply_command(
                 'a',
@@ -4483,7 +4564,7 @@ airport: (6 8 w);
         9,
         Destination::Exit(2),
     ));
-    auto.apply_command('a', CommandInput::parse_str("atw@b0b").unwrap().1)
+    auto.apply_command('a', parse_with_offset("atw@b0", -1).1)
         .unwrap();
     assert_eq!(auto.find_plane('a').unwrap().status, PlaneStatus::Ignored);
 
@@ -4496,7 +4577,7 @@ airport: (6 8 w);
         5,
         Destination::Exit(2),
     ));
-    auto.apply_command('a', CommandInput::parse_str("atw@b0b").unwrap().1)
+    auto.apply_command('a', parse_with_offset("atw@b0", -1).1)
         .unwrap();
     assert_eq!(auto.find_plane('a').unwrap().status, PlaneStatus::Unmarked);
     // Tick 1: (3,5)->(4,5), Tick 2: (4,5)->(5,5), Tick 3: triggers at (5,5) and re-marks!
@@ -5017,7 +5098,21 @@ airport: (10 5 d) (6 10 x);
     assert_eq!(state.safe_planes, 1);
     assert!(!state.is_over());
 
-    // 2. `aa0@b0b` (1 before b0 -> triggers at (6,5), 4 cells from Airport 0) aligns alt 4 landing!
+    let parse_with_offset = |input: &str, offset: i32| -> (char, PlaneCommand) {
+        let mut ci = CommandInput::new();
+        for ch in input.chars() {
+            assert!(ci.push_char(ch), "unexpected char '{}' in '{}'", ch, input);
+        }
+        if offset != 0 {
+            assert!(ci.adjust_delay_offset(offset));
+        }
+        match ci.submit() {
+            SubmitOutcome::Command { plane, command } => (plane, command),
+            other => panic!("expected command for '{}', got {:?}", input, other),
+        }
+    };
+
+    // 2. `aa0@b0` + Down (1 before b0 -> triggers at (6,5), 4 cells from Airport 0) aligns alt 4 landing!
     let mut before = GameState::new_empty(map.clone(), Rng::from_seed(2)).with_auto_ignore(true);
     before.airborne.push(make_plane(
         0,
@@ -5029,7 +5124,7 @@ airport: (10 5 d) (6 10 x);
         false,
     ));
     before
-        .apply_command('a', CommandInput::parse_str("aa0@b0b").unwrap().1)
+        .apply_command('a', parse_with_offset("aa0@b0", -1).1)
         .unwrap();
     assert_eq!(before.find_plane('a').unwrap().status, PlaneStatus::Ignored);
     assert_eq!(
@@ -5042,7 +5137,36 @@ airport: (10 5 d) (6 10 x);
     assert_eq!(before.safe_planes, 1);
     assert!(!before.is_over());
 
-    // 3. `aa0@b0a` (1 after b0 -> triggers at (8,5), 2 cells from Airport 0) aligns alt 2 landing!
+    // 2b. Multi-step before (`aa0@b0` + Down*2 -> triggers at (5,5), 5 cells from Airport 0) aligns alt 5 landing!
+    let mut before2 = GameState::new_empty(map.clone(), Rng::from_seed(22)).with_auto_ignore(true);
+    before2.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(3, 5),
+        Direction::EAST,
+        5,
+        Destination::Airport(0),
+        false,
+    ));
+    before2
+        .apply_command('a', parse_with_offset("aa0@b0", -2).1)
+        .unwrap();
+    assert_eq!(
+        before2.find_plane('a').unwrap().status,
+        PlaneStatus::Ignored
+    );
+    assert_eq!(
+        before2.find_plane('a').unwrap().info_command_string(),
+        "a0 @ b0-2"
+    );
+    for _ in 0..7 {
+        before2.step();
+    }
+    assert_eq!(before2.safe_planes, 1);
+    assert!(!before2.is_over());
+
+    // 3. `aa0@b0` + Up (1 after b0 -> triggers at (8,5), 2 cells from Airport 0) aligns alt 2 landing,
+    //    and multi-step after (+2 -> triggers at (9,5), 1 cell from Airport 0) aligns alt 1 landing!
     let mut after = GameState::new_empty(map.clone(), Rng::from_seed(3));
     after.airborne.push(make_plane(
         0,
@@ -5054,13 +5178,36 @@ airport: (10 5 d) (6 10 x);
         false,
     ));
     after
-        .apply_command('a', CommandInput::parse_str("aa0@b0a").unwrap().1)
+        .apply_command('a', parse_with_offset("aa0@b0", 1).1)
         .unwrap();
     for _ in 0..3 {
         after.step();
     }
     assert_eq!(after.safe_planes, 1);
     assert!(!after.is_over());
+
+    let mut after2 = GameState::new_empty(map.clone(), Rng::from_seed(33));
+    after2.airborne.push(make_plane(
+        0,
+        PlaneKind::Jet,
+        Coord::new(6, 5),
+        Direction::EAST,
+        1,
+        Destination::Airport(0),
+        false,
+    ));
+    after2
+        .apply_command('a', parse_with_offset("aa0@b0", 2).1)
+        .unwrap();
+    assert_eq!(
+        after2.find_plane('a').unwrap().info_command_string(),
+        "a0 @ b0+2"
+    );
+    for _ in 0..4 {
+        after2.step();
+    }
+    assert_eq!(after2.safe_planes, 1);
+    assert!(!after2.is_over());
 
     // 4. Chaining after a queued delayed turn: `atx@b1` (turn South at (6,5)) + `aa0@b2` (descend to 0 at (6,8),
     //    2 cells north of Airport 1 at (6,10) facing South) -> safe landing!
@@ -5092,7 +5239,8 @@ airport: (10 5 d) (6 10 x);
     assert_eq!(chain.safe_planes, 1);
     assert!(!chain.is_over());
 
-    // 5. Validation errors: off-path beacon, already on beacon (`At`), out-of-arena `After`, and classic mode.
+    // 5. Validation errors: off-path beacon, already on beacon (`At`), out-of-arena `After`,
+    //    behind-plane multi-step `Before`, and classic mode.
     let mut val = GameState::new_empty(map.clone(), Rng::from_seed(5));
     val.airborne.push(make_plane(
         0,
@@ -5117,18 +5265,34 @@ airport: (10 5 d) (6 10 x);
             .message,
         "Beacon is not in flight path"
     );
-    // `After` Beacon 3 (1,5) heading WEST lands on border (0,5) -> outside arena!
+    // `After` Beacon 3 (1,5) heading WEST lands on/beyond border (0,5) -> outside arena!
     assert_eq!(
-        val.apply_command('a', CommandInput::parse_str("aa0@b3a").unwrap().1)
+        val.apply_command('a', parse_with_offset("aa0@b3", 1).1)
             .unwrap_err()
             .message,
         "Trigger cell after beacon is outside the arena"
+    );
+    assert_eq!(
+        val.apply_command('a', parse_with_offset("aa0@b3", 3).1)
+            .unwrap_err()
+            .message,
+        "Trigger cell after beacon is outside the arena"
+    );
+    // Multi-step `Before` whose trigger cell lies behind the plane (plane at (5,5) heading East,
+    // 3 before Beacon 0 (7,5) = (4,5)) -> behind plane!
+    val.airborne[0].pos = Coord::new(5, 5);
+    val.airborne[0].dir = Direction::EAST;
+    assert_eq!(
+        val.apply_command('a', parse_with_offset("aa0@b0", -3).1)
+            .unwrap_err()
+            .message,
+        "Trigger cell before beacon is behind plane"
     );
     // Off-path `After` when flying away from Beacon 0 (plane at (8,5) heading East, Beacon 0 at (7,5) behind it).
     val.airborne[0].pos = Coord::new(8, 5);
     val.airborne[0].dir = Direction::EAST;
     assert_eq!(
-        val.apply_command('a', CommandInput::parse_str("aa0@b0a").unwrap().1)
+        val.apply_command('a', parse_with_offset("aa0@b0", 1).1)
             .unwrap_err()
             .message,
         "Beacon is not in flight path"
